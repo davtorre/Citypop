@@ -1,0 +1,19 @@
+# Ignore binaries
+*.o
+*.a
+*.out
+*.tsv
+*.dat
+epic_editor
+epic_solver
+# Ignore temporary files, personal notes and scientific papers
+tmp/
+debug_*/
+solver*
+validate_data*
+briefs/
+design_principles/
+theory/
+Resources/
+
+.DS_Store
