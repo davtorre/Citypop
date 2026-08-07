@@ -2167,11 +2167,34 @@ int main(int argc, char **argv)
         }
     }
 
+    /* Timing messages, not a live bar, around the two df_load() calls:
+     * df_load itself is inside skn_df/skn_csv (a shared dependency, opaque
+     * to this file -- see read_raw_string_column's own comment on the
+     * same constraint), so there's no per-row hook to drive a real
+     * progress bar from during the parse itself. This at least tells the
+     * user the program isn't frozen and roughly where the wall-clock went,
+     * without pretending to a precision we don't have. */
+    time_t t_load_start = time(NULL);
+    log_stderr("Loading household config catalog from '%s'...\n", config_path);
     if (load_catalog(config_path) != 0) return 1;
+    log_stderr("  -> %d catalog rows (%.0fs)\n", n_catalog, difftime(time(NULL), t_load_start));
+
+    t_load_start = time(NULL);
+    log_stderr("Loading census tracts from '%s'...\n", census_path);
     if (load_tracts(census_path) != 0) { free(catalog); return 1; }
+    log_stderr("  -> %d census tracts (%.0fs)\n", n_areas, difftime(time(NULL), t_load_start));
 
     /* ---- PM-PROTO-003-A §5: forced pass, before anything sized off
-     * n_motifs is allocated (see file header / get_or_create_conf_pos). ---- */
+     * n_motifs is allocated (see file header / get_or_create_conf_pos). ----
+     * This loop -- not df_load -- is the one genuinely likely to dominate
+     * wall-clock here: get_or_create_conf_pos (called once per
+     * trivial_single tract, up to N_AGENTS times per trivial_singles_only
+     * tract) does a linear strcmp scan over catalog[] (tens of thousands of
+     * rows at real scale) on every call -- an O(n_trivial_tracts *
+     * n_catalog) cost in the worst case. A live bar here at least makes
+     * that visible/honest instead of silent; turning the scan itself into
+     * a hash/sorted lookup would be the real fix if this shows up as slow
+     * in practice, separate from what was asked for here. */
     tract_status = (int *)calloc((size_t)n_areas, sizeof(int));
     area_sparse   = (AreaSparse *)calloc((size_t)n_areas, sizeof(AreaSparse));
     area_feasible = (int *)calloc((size_t)n_areas, sizeof(int));
@@ -2180,6 +2203,13 @@ int main(int argc, char **argv)
     if (!tract_status || !area_sparse || !area_feasible || !extras) {
         fprintf(stderr, "Out of memory allocating per-tract state\n");
         return 1;
+    }
+
+    if (progress) {
+        pbar = sbars_init(1, stderr);
+        sbars_config(pbar, 0, n_areas, 40);
+        fprintf(stderr, "Progress: bar 0 = tract classification / forced-solve pass\n");
+        sbars_start(pbar);
     }
 
     for (int t = 0; t < n_areas; t++) {
@@ -2195,7 +2225,10 @@ int main(int argc, char **argv)
             area_feasible[t] = 1;
         }
         /* valid/population_over/population_under: left for phase1/phase2 */
+        if (pbar) sbars_step(pbar, 0, 1);
     }
+
+    if (pbar) { sbars_finish(pbar); sbars_free(pbar); pbar = NULL; }
 
     finalize_motifs();
     free(catalog); catalog = NULL;
