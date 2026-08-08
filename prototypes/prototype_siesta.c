@@ -288,6 +288,20 @@ static double g_highs_time_limit = 0.0;
  * the time-limit-with-feasible-incumbent policy below is what handles it). */
 static double g_mip_rel_gap = 0.01;
 
+/* --timeout-to-elastic (user-requested, temporary "make sure the run
+ * finishes" measure): when a NON-elastic solve (Tier 1 or 2) times out with
+ * NO feasible solution at all -- the one case that still halts the whole
+ * run via probe_dump_and_exit -- skip the normal patience/tier-escalation
+ * path and jump this area straight to Tier 3/elastic instead, which always
+ * succeeds. Applied uniformly to both Phase 1 and Phase 2 (both go through
+ * solve_area_residual/solve_subset_residual), not just Phase 1, since
+ * leaving Phase 2 on the old halt-on-timeout behavior would defeat the
+ * stated goal of the run actually reaching the end. Does NOT change
+ * anything about a timeout that's already at Tier 3 (elastic) -- if even
+ * the elastic fallback times out with nothing, that's still the genuinely
+ * alarming case and still halts. */
+static int g_timeout_to_elastic = 0;
+
 /* ---- PM-PROTO-003-B §1: candidate domains, ladder-only ----
  * area_candidates is sized n_areas but only ever populated for entries
  * with status_ladder(tract_status[t]) true -- trivial/excluded tracts'
@@ -1309,7 +1323,8 @@ static int solve_subset_residual(ResidualScratch *rc, int *x_result,
                                  int dummy_objective,
                                  double violation_out[N_HARD_ROWS],
                                  double *obj_out,
-                                 int area_idx, int tier)
+                                 int area_idx, int tier,
+                                 int *out_timeout_no_solution)
 {
     int n_t = dummy_objective ? 0 : n_subset;
     int slack_minus_base = n_subset + n_t;
@@ -1458,6 +1473,17 @@ static int solve_subset_residual(ResidualScratch *rc, int *x_result,
         if (sol_status == kHighsSolutionStatusFeasible) {
             feasible = 1;
             timed_out_but_feasible = 1;
+        } else if (!elastic && g_timeout_to_elastic) {
+            /* --timeout-to-elastic: no solution at all at a non-elastic
+             * tier, but the caller (solve_area_residual) has been told to
+             * skip the normal patience/tier-escalation path and jump
+             * straight to Tier 3 for this area instead of halting the run.
+             * feasible stays 0 -- the actual escalation decision lives in
+             * the caller, this function just reports why. */
+            if (out_timeout_no_solution) *out_timeout_no_solution = 1;
+            log_stderr("Warning: area_idx=%d tier=%d hit HiGHS time_limit (%.3gs) with NO feasible "
+                      "solution -- --timeout-to-elastic active, escalating straight to Tier 3\n",
+                      area_idx, tier, g_highs_time_limit);
         } else {
             probe_dump_and_exit(highs, rc, motif_indices, n_subset, area_idx, tier, elastic,
                                dummy_objective, status, agent_targets, dwellings); /* never returns */
@@ -1550,15 +1576,27 @@ static int solve_area_residual(int area_idx, int macro_id, TractStatus status,
             n = n_domain;
         }
 
+        int timeout_no_solution = 0;
         int feasible = solve_subset_residual(&res_scratch, x_result_buf, domain, n, status,
                                              agent_targets, dwellings, h_track, p_track,
                                              elastic, elastic_penalty, dummy_objective,
-                                             violation_out, obj_out, area_idx, tier);
+                                             violation_out, obj_out, area_idx, tier,
+                                             &timeout_no_solution);
         if (feasible || elastic) {
             if (!feasible)
                 log_stderr("BUG: area infeasible even at Tier 3/elastic (macroregional_id=%d) "
                            "-- elastic rows should make this unreachable\n", macro_id);
             return feasible;
+        }
+
+        if (timeout_no_solution) {
+            /* --timeout-to-elastic: bypass the normal patience/tier-
+             * escalation path entirely and jump straight to Tier 3 -- see
+             * solve_subset_residual's own comment for the reasoning. */
+            n_domain = sample_by_exp(domain_sample_buf, vc->indices, vc->size, h_track, p_track, sample_cap);
+            tier = 3;
+            elastic = 1;
+            continue;
         }
 
         if (tier == 1) {
@@ -2154,6 +2192,7 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--highs-time-limit") == 0 && i + 1 < argc) g_highs_time_limit     = atof(argv[++i]);
         else if (strcmp(argv[i], "--phase1-dummy-objective") == 0) phase1_dummy_objective = 1;
         else if (strcmp(argv[i], "--mip-rel-gap")       == 0 && i + 1 < argc) g_mip_rel_gap   = atof(argv[++i]);
+        else if (strcmp(argv[i], "--timeout-to-elastic") == 0) g_timeout_to_elastic = 1;
         else {
             fprintf(stderr,
                    "Unknown or malformed argument: %s\n"
@@ -2161,7 +2200,8 @@ int main(int argc, char **argv)
                    "[--epsilon N] [--max-sweeps N] [--json-out PATH] [--elastic-penalty N] "
                    "[--sample-cap N] [--max-patience N] [--config-path PATH] [--census-path PATH] "
                    "[--checkpoint-out PATH] [--resume-from PATH] [--checkpoint-every N] "
-                   "[--highs-time-limit SECONDS] [--phase1-dummy-objective] [--mip-rel-gap N]\n",
+                   "[--highs-time-limit SECONDS] [--phase1-dummy-objective] [--mip-rel-gap N] "
+                   "[--timeout-to-elastic]\n",
                    argv[i], argv[0]);
             return 1;
         }
@@ -2315,10 +2355,10 @@ int main(int argc, char **argv)
         log_stderr("[MCMC] seed=%u T0=%.4g alpha=%.4g epsilon=%.4g max_sweeps=%d "
                   "elastic_penalty=%.4g sample_cap=%d max_patience=%d n_areas=%d n_ladder_areas=%d "
                   "n_motifs=%d n_extras=%d phase1_dummy_objective=%d highs_time_limit=%.4g "
-                  "mip_rel_gap=%.4g\n",
+                  "mip_rel_gap=%.4g timeout_to_elastic=%d\n",
                   seed, T0, alpha, epsilon, max_sweeps, elastic_penalty, sample_cap, max_patience,
                   n_areas, n_ladder_areas, n_motifs, n_motifs - n_catalog,
-                  phase1_dummy_objective, g_highs_time_limit, g_mip_rel_gap);
+                  phase1_dummy_objective, g_highs_time_limit, g_mip_rel_gap, g_timeout_to_elastic);
 
     srand(seed);
 
