@@ -10,6 +10,7 @@ epic_solver
 tmp/
 debug_*/
 solver*
+testing_libraries/test
 validate_data*
 briefs/
 design_principles/
@@ -17,3 +18,7 @@ theory/
 Resources/
 
 .DS_Store
+# Ignore data
+prototypes/data/
+data/
+scripts/preprocessing_data_scripts
