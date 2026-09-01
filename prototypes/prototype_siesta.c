@@ -288,6 +288,16 @@ static double g_highs_time_limit = 0.0;
  * the time-limit-with-feasible-incumbent policy below is what handles it). */
 static double g_mip_rel_gap = 0.01;
 
+/* --presolve-off (user-requested, prototype_siesta_v2's spike found presolve
+ * -- not simplex reoptimization or B&B search -- dominates per-solve wall-
+ * clock at this scale: on a 20-tract sample, disabling it cut total time
+ * ~4x with mip_node_count staying <=1 throughout, meaning presolve's own
+ * cost (bound-propagation/probing, re-run from scratch on every single
+ * Highs_run call) rather than solving itself is where the time goes. Off by
+ * default -- this only changes behavior when explicitly requested, exactly
+ * like every other tuning flag in this file. */
+static int g_presolve_off = 0;
+
 /* --timeout-to-elastic (user-requested, temporary "make sure the run
  * finishes" measure): when a NON-elastic solve (Tier 1 or 2) times out with
  * NO feasible solution at all -- the one case that still halts the whole
@@ -1440,6 +1450,8 @@ static int solve_subset_residual(ResidualScratch *rc, int *x_result,
 
     void *highs = Highs_create();
     Highs_setBoolOptionValue(highs, "output_flag", 0);
+    if (g_presolve_off)
+        Highs_setStringOptionValue(highs, "presolve", "off");
     if (g_highs_time_limit > 0.0)
         Highs_setDoubleOptionValue(highs, "time_limit", g_highs_time_limit);
     Highs_setDoubleOptionValue(highs, "mip_rel_gap", g_mip_rel_gap);
@@ -2193,6 +2205,7 @@ int main(int argc, char **argv)
         else if (strcmp(argv[i], "--phase1-dummy-objective") == 0) phase1_dummy_objective = 1;
         else if (strcmp(argv[i], "--mip-rel-gap")       == 0 && i + 1 < argc) g_mip_rel_gap   = atof(argv[++i]);
         else if (strcmp(argv[i], "--timeout-to-elastic") == 0) g_timeout_to_elastic = 1;
+        else if (strcmp(argv[i], "--presolve-off")       == 0) g_presolve_off = 1;
         else {
             fprintf(stderr,
                    "Unknown or malformed argument: %s\n"
@@ -2201,7 +2214,7 @@ int main(int argc, char **argv)
                    "[--sample-cap N] [--max-patience N] [--config-path PATH] [--census-path PATH] "
                    "[--checkpoint-out PATH] [--resume-from PATH] [--checkpoint-every N] "
                    "[--highs-time-limit SECONDS] [--phase1-dummy-objective] [--mip-rel-gap N] "
-                   "[--timeout-to-elastic]\n",
+                   "[--timeout-to-elastic] [--presolve-off]\n",
                    argv[i], argv[0]);
             return 1;
         }
@@ -2355,10 +2368,11 @@ int main(int argc, char **argv)
         log_stderr("[MCMC] seed=%u T0=%.4g alpha=%.4g epsilon=%.4g max_sweeps=%d "
                   "elastic_penalty=%.4g sample_cap=%d max_patience=%d n_areas=%d n_ladder_areas=%d "
                   "n_motifs=%d n_extras=%d phase1_dummy_objective=%d highs_time_limit=%.4g "
-                  "mip_rel_gap=%.4g timeout_to_elastic=%d\n",
+                  "mip_rel_gap=%.4g timeout_to_elastic=%d presolve_off=%d\n",
                   seed, T0, alpha, epsilon, max_sweeps, elastic_penalty, sample_cap, max_patience,
                   n_areas, n_ladder_areas, n_motifs, n_motifs - n_catalog,
-                  phase1_dummy_objective, g_highs_time_limit, g_mip_rel_gap, g_timeout_to_elastic);
+                  phase1_dummy_objective, g_highs_time_limit, g_mip_rel_gap, g_timeout_to_elastic,
+                  g_presolve_off);
 
     srand(seed);
 
