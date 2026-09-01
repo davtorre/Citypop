@@ -1,6 +1,15 @@
-/* prototype_dynamo.c — DYNAMO/SCB-scale (8 agents x 10 dwelling sizes) schema,
+/* prototype_dynamo.c — DYNAMO/SCB-scale (8 agents x 12 dwelling sizes) schema,
  * status classification, forced solutions, tier/sweep solve, Siesta-shaped
  * JSON output.
+ *
+ * PMD-010 (2026-08-13): DYNAMO v0.1.1 supersedes v0.1.0 as the input release.
+ * family_size now genuinely ranges 1..12, not 1..10 (verified directly
+ * against the live Parquet: every one of 15,309 lan-level rows has
+ * token-count == family_size exactly, 0 mismatches) -- N_DWELLINGS bumped
+ * 10 -> 12 accordingly, dwell_names/DWELL_SIZE_MIN/DWELL_SIZE_MAX extended,
+ * everything else referenced the constant symbolically already (confirmed
+ * by grep) so needed no further change. Pure dimension bump, no logic
+ * change -- see those arrays' own comment for the full story.
  *
  * post-PMD-004 fix-up (user-requested, 2026-08-10): `--progress` progress
  * bars, ported from prototype_siesta.c (SknBarSet/sbars_*), same two-phase
@@ -54,11 +63,12 @@
  *     a plain 8-way strcmp scan instead of a numeric decode, cheap at this
  *     scale (N_AGENTS=8 vs. 32).
  *   - Every dwelling bucket is single-width, SIZE_MIN[s]==SIZE_MAX[s]==s+1
- *     for s in 0..9 (PMD-003 Context item 2) -- unlike ISTAT's open-ended
- *     "6+" bucket, there is no top bucket requiring special-case handling in
- *     finalize_motifs' extra size_index derivation (see that function) or in
- *     parse_size_label (plain "1".."10" integers, no "6+" string to special-
- *     case). Same absence of an open-ended bucket also means
+ *     for s in 0..11 (PMD-003 Context item 2, extended 0..9 -> 0..11 by
+ *     PMD-010) -- unlike ISTAT's open-ended "6+" bucket, there is no top
+ *     bucket requiring special-case handling in finalize_motifs' extra
+ *     size_index derivation (see that function) or in parse_size_label
+ *     (plain "1".."12" integers, no "6+" string to special-case). Same
+ *     absence of an open-ended bucket also means
  *     build_candidate_subset's population_over carve-out (see its own
  *     comment) is the only status-conditioned filtering rule needed here --
  *     nothing else about dwelling buckets is size-ambiguous the way ISTAT's
@@ -99,7 +109,9 @@
 #define MAX_CONF    2048    /* canonicalized household_conf buffer */
 #define MAX_TOKENS   512    /* canonicalize_conf's token-count ceiling */
 #define N_AGENTS       8    /* {child,youth,adult,senior} x {F,M} */
-#define N_DWELLINGS   10    /* family sizes 1..10, single-width buckets */
+#define N_DWELLINGS   12    /* family sizes 1..12, single-width buckets --
+                                PMD-010: DYNAMO v0.1.1 extends family_size
+                                from 1..10 to 1..12, see comment below */
 #define N_HARD_ROWS (N_AGENTS + N_DWELLINGS)
 
 /* Plain lexicographic order of the token string itself -- confirmed against
@@ -112,17 +124,22 @@ static const char *agent_names[N_AGENTS] = {
 };
 
 static const char *dwell_names[N_DWELLINGS] = {
-    "1", "2", "3", "4", "5", "6", "7", "8", "9", "10"
+    "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12"
 };
 
 /* Every bucket single-width (PMD-003 Context item 2) -- there is no
- * open-ended top bucket here at all, unlike ISTAT's "6+" (capped at 8). If a
- * future re-verification of live data ever turns up a family_size outside
- * 1..10, or evidence that 10 is actually a suppressed open-ended tail after
- * all, this table would need revisiting -- PMD-000/PMD-003 both re-checked
- * this against the full real dataset and found no such case. */
-static const int DWELL_SIZE_MIN[N_DWELLINGS] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
-static const int DWELL_SIZE_MAX[N_DWELLINGS] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+ * open-ended top bucket here at all, unlike ISTAT's "6+" (capped at 8).
+ * PMD-003's original comment flagged this exact scenario as a live
+ * possibility ("if a future re-verification of live data ever turns up a
+ * family_size outside 1..10 ... this table would need revisiting") -- it
+ * has now happened: DYNAMO v0.1.1 (PMD-010) confirmed family_size genuinely
+ * ranges 1..12, verified directly against the live Parquet (every one of
+ * 15,309 lan-level rows has token-count == family_size exactly, 0
+ * mismatches, so 12 is a real structural max, not a suppressed tail). Table
+ * extended accordingly; still every bucket single-width, same shape
+ * decision as before, just two more of them. */
+static const int DWELL_SIZE_MIN[N_DWELLINGS] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+static const int DWELL_SIZE_MAX[N_DWELLINGS] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
 
 /* Fixture defaults (PMD-003 §2) -- this brief's own verification target.
  * --config-path/--census-path override them, e.g. to point at PMD-000's
@@ -136,7 +153,7 @@ static const int DWELL_SIZE_MAX[N_DWELLINGS] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
 /* ---- PMD-003 §3: status classification ----
  * Direct structural port of prototype_siesta.c's classify_tract -- same
  * eight statuses, same priority order (first matching condition wins),
- * generalized to N_AGENTS=8/N_DWELLINGS=10. */
+ * generalized to N_AGENTS=8/N_DWELLINGS=12. */
 typedef enum {
     STATUS_FICTITIOUS = 0,
     STATUS_NO_DWELLINGS,
@@ -458,9 +475,9 @@ static void parse_agents(const char *conf, int agents[N_AGENTS])
     }
 }
 
-/* size_label is a plain integer string "1".."10" here -- no "6+" bucket to
+/* size_label is a plain integer string "1".."12" here -- no "6+" bucket to
  * special-case (PMD-003 Context item 2). Returns the 0-based dwelling index
- * (size 1 -> 0, ..., size 10 -> 9), or -1 for anything outside that range. */
+ * (size 1 -> 0, ..., size 12 -> 11), or -1 for anything outside that range. */
 static int parse_size_label(const char *label)
 {
     size_t len = strlen(label);
@@ -538,7 +555,9 @@ static TractStatus classify_tract(int t)
  * mechanics, not implementation; HiGHS row construction is PMD-004's job) ----
  *
  * Same one-sided rule as prototype_siesta.c's solve_subset_residual (its own
- * PM-PROTO-003-A §6), generalized to these 10 dwelling rows. For a hard row
+ * PM-PROTO-003-A §6), generalized to these 12 dwelling rows (10 as of
+ * PMD-003/PMD-004, bumped to 12 by PMD-010 -- see N_DWELLINGS' own comment).
+ * For a hard row
  * r >= N_AGENTS (i.e. a dwelling-size row s = r - N_AGENTS), the LP's slack
  * pair around that row's equality target D_s is NOT symmetric once the
  * tract's status is population_over or population_under:
@@ -590,13 +609,13 @@ static int df_col_index(const DataFrame *df, const char *name)
  * df_load never exposes a schema-override entry point -- it always calls
  * the type-inferring csv_load. That's fine for columns that are
  * semantically numbers, but size_label here is a label that merely LOOKS
- * numeric (every value "1".."10" is all-digit, so skn_csv will infer
+ * numeric (every value "1".."12" is all-digit, so skn_csv will infer
  * DF_INT for it, same failure mode prototype_siesta.c hit on ISTAT's
  * size_label when its fixture had no "6+" row) and df_get_string hard-exits
  * the moment inference guesses DF_INT for it. Fixed at the loader: read
  * whichever type inference actually produced and format back to the same
  * digit string either way. Safe here (unlike census_tract_ID, see
- * load_tracts) because size_label's values are always tiny (1..10, nowhere
+ * load_tracts) because size_label's values are always tiny (1..12, nowhere
  * near 32-bit int overflow). */
 static void df_get_string_lenient(const DataFrame *df, const char *name,
                                   char out_buf[][MAX_ID], int row_count)
@@ -923,7 +942,7 @@ static void finalize_motifs(void)
          * total_households==1 for any tract that reaches solve_trivial_single,
          * which forces n_tokens (== that tract's total_agents) to equal
          * exactly its one dwelling's single-width bucket size, always in
-         * 1..10 -- never derived independently here, so a defensive FATAL
+         * 1..N_DWELLINGS -- never derived independently here, so a defensive FATAL
          * check catches a violation of that invariant rather than silently
          * indexing motifs[i].size_index out of [0, N_DWELLINGS). */
         if (motifs[i].n_tokens < 1 || motifs[i].n_tokens > N_DWELLINGS) {
@@ -1312,7 +1331,7 @@ static void probe_dump_and_exit(void *highs, const ResidualScratch *rc,
  * dwelling-row bounds (§6, now actually wired up), optionally elastic ----
  * Direct port of prototype_siesta.c's solve_subset_residual -- same
  * abs-value-linearization + always-present-slack-pair machinery, generalized
- * to N_AGENTS=8/N_DWELLINGS=10. Each hard row r's slack pair is either
+ * to N_AGENTS=8/N_DWELLINGS=12. Each hard row r's slack pair is either
  * "always free" (population_over's excess side, population_under's
  * shortfall side -- PMD-003 §6) or "pinned to 0 unless elastic" (every other
  * case) -- see PMD-003 §6's documentation comment for the full rule and its
