@@ -10,7 +10,8 @@ epic_solver
 tmp/
 debug_*/
 solver*
-prototype_*
+prototype_siesta
+prototype_dynamo
 testing_libraries/test
 validate_data*
 briefs/
@@ -23,3 +24,13 @@ Resources/
 prototypes/data/
 data/
 scripts/preprocessing_data_scripts
+
+# Ignore Python virtualenvs
+.venv/
+
+# Ignore report output
+*.png
+*.html
+*.pdf
+*.md
+scripts/report_generation/schemas/*.json
