@@ -1,0 +1,27 @@
+{
+  "id": "siesta",
+  "short_label": "Siesta",
+  "display_name": "Siesta (Italy)",
+  "household_config_csv": "prototypes/data/household_config_siesta_real.csv",
+  "census_tracts_csv": "prototypes/data/census_tracts_siesta_real.csv",
+  "schema_json": "scripts/report_generation/schemas/siesta_schema.json",
+  "output_schema_json": "scripts/report_generation/schemas/output_schema.json",
+  "output_json": "prototypes/data/siesta_output.json",
+  "agent_column_format": "prefix",
+  "household_conf_separator": ",",
+  "status_filter": {"column": "status", "valid_value": "valid"},
+  "output_md": "scripts/report_generation/reports/siesta_full_report.md",
+  "output_html": "scripts/report_generation/reports/siesta_full_report.html",
+  "full_population_parquet": "prototypes/data/siesta_full_population.parquet",
+  "population_schema_json": "scripts/report_generation/schemas/population_schema.json",
+  "ground_truth_tables": {
+    "household_type": "data/siesta-ground-truth/tables/household_type_given_conf.parquet",
+    "professional_condition": "data/siesta-ground-truth/tables/professional_condition.parquet",
+    "sector": "data/siesta-ground-truth/tables/working_status.parquet",
+    "age": "data/siesta-ground-truth/tables/age_pyramid_by_municipality.parquet",
+    "od_matrix": "data/siesta-ground-truth/tables/origin_destination_data_by_activity.parquet"
+  },
+  "auxiliary_tables": {
+    "buildings": "data/siesta-ground-truth/tables/buildings.parquet"
+  }
+}

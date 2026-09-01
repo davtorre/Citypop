@@ -1,0 +1,37 @@
+{
+  "id": "dynamo_v011",
+  "short_label": "Dynamo v0.1.1",
+  "display_name": "Dynamo (Sweden, v0.1.1 deep-sweep)",
+  "household_config_csv": "prototypes/data/household_config_dynamo_real.csv",
+  "census_tracts_csv": "prototypes/data/census_tracts_dynamo_real.csv",
+  "schema_json": "scripts/report_generation/schemas/dynamo_schema.json",
+  "output_schema_json": "scripts/report_generation/schemas/output_schema.json",
+  "output_json": "prototypes/data/checkpoint_dynamo_v011.json",
+  "agent_column_format": "suffix",
+  "household_conf_separator": "|",
+  "status_filter": null,
+  "output_md": "scripts/report_generation/reports/dynamo_full_v011_report.md",
+  "output_html": "scripts/report_generation/reports/dynamo_full_v011_report.html",
+  "full_population_parquet": "data/dynamo-full-2020-v0.1.1/output/dynamo_full_population.parquet",
+  "population_schema_json": "scripts/report_generation/schemas/population_schema.json",
+  "deso_shapefile": "data/dynamo-ab-2020-v0.1.0/deso_shapefile/DeSO_2018.gpkg",
+  "assignment_parquets": {
+    "family_type": "prototypes/data/dynamo_family_type_assignment.parquet",
+    "age": "prototypes/data/dynamo_age_assignment.parquet",
+    "activity": "prototypes/data/dynamo_activity_assignment.parquet",
+    "sector": "prototypes/data/dynamo_sector_assignment.parquet"
+  },
+  "ground_truth_tables": {
+    "family_type": "data/dynamo-full-2020-v0.1.1/tables/household_type_given_conf.parquet",
+    "age": "data/dynamo-full-2020-v0.1.1/tables/age_pyramid.parquet",
+    "activity": "data/dynamo-full-2020-v0.1.1/tables/professional_condition.parquet",
+    "sector": "data/dynamo-full-2020-v0.1.1/tables/working_status.parquet",
+    "od_matrix": "data/dynamo-full-2020-v0.1.1/tables/od_by_activity.parquet",
+    "schedules": "data/dynamo-full-2020-v0.1.1/tables/schedule_assignment.parquet",
+    "income_band": "data/dynamo-full-2020-v0.1.1/tables/income_band.parquet",
+    "employment_status": "data/dynamo-full-2020-v0.1.1/tables/employment_status.parquet",
+    "education_level": "data/dynamo-full-2020-v0.1.1/tables/age_sex_education.parquet",
+    "occupation_code": "data/dynamo-full-2020-v0.1.1/tables/occupation.parquet",
+    "industry_code": "data/dynamo-full-2020-v0.1.1/tables/industry.parquet"
+  }
+}

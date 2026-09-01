@@ -1,0 +1,13 @@
+{
+  "id": "siesta",
+  "short_label": "Siesta",
+  "display_name": "Siesta (Italy)",
+  "household_config_csv": "prototypes/data/household_config_siesta_real.csv",
+  "census_tracts_csv": "prototypes/data/census_tracts_siesta_real.csv",
+  "schema_json": "scripts/report_generation/schemas/siesta_schema.json",
+  "agent_column_format": "prefix",
+  "household_conf_separator": ",",
+  "status_filter": {"column": "status", "valid_value": "valid"},
+  "output_md": "scripts/report_generation/reports/siesta_input_report.md",
+  "output_html": "scripts/report_generation/reports/siesta_input_report.html"
+}

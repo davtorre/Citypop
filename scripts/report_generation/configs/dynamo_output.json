@@ -1,0 +1,15 @@
+{
+  "id": "dynamo",
+  "short_label": "Dynamo",
+  "display_name": "Dynamo (Sweden)",
+  "household_config_csv": "prototypes/data/household_config_dynamo_real.csv",
+  "census_tracts_csv": "prototypes/data/census_tracts_dynamo_real.csv",
+  "schema_json": "scripts/report_generation/schemas/dynamo_schema.json",
+  "output_schema_json": "scripts/report_generation/schemas/output_schema.json",
+  "output_json": "dynamo_sweden_v1.json",
+  "agent_column_format": "suffix",
+  "household_conf_separator": "|",
+  "status_filter": null,
+  "output_md": "scripts/report_generation/reports/dynamo_output_report.md",
+  "output_html": "scripts/report_generation/reports/dynamo_output_report.html"
+}
