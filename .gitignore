@@ -6,12 +6,16 @@
 *.dat
 epic_editor
 epic_solver
+prototype_siesta_v2
+prototype_dynamo_v2
+prototype_siesta
+prototype_dynamo
+dynamo*.json
+siesta*.json
 # Ignore temporary files, personal notes and scientific papers
 tmp/
 debug_*/
 solver*
-prototype_siesta
-prototype_dynamo
 testing_libraries/test
 validate_data*
 briefs/
