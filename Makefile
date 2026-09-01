@@ -54,4 +54,21 @@ prototype_dynamo: prototypes/prototype_dynamo.c
 		$(HIGHS_LIB) $(HIGHS_RPATH) $(PLATFORM_LIBS) \
 		-o prototypes/prototype_dynamo
 
+# Exploratory spike (not brief-driven, see file header) -- centroid-clustering
+# / HiGHS warm-start hypothesis test, benchmarked against a cold rebuild
+# baseline on a random sample of real Siesta census tracts.
+prototype_siesta_v2: prototypes/prototype_siesta_v2.c
+	$(CC) $(CFLAGS) prototypes/prototype_siesta_v2.c \
+		$(URSULA_INC) $(SKINNY_INC) $(HIGHS_INC) \
+		$(HIGHS_LIB) $(HIGHS_RPATH) $(PLATFORM_LIBS) \
+		-o prototypes/prototype_siesta_v2
+
+# Same spike, DYNAMO/SCB schema (N_AGENTS=8/N_DWELLINGS=10, much smaller
+# per-macroregion column count than Siesta) -- see file header.
+prototype_dynamo_v2: prototypes/prototype_dynamo_v2.c
+	$(CC) $(CFLAGS) prototypes/prototype_dynamo_v2.c \
+		$(URSULA_INC) $(SKINNY_INC) $(HIGHS_INC) \
+		$(HIGHS_LIB) $(HIGHS_RPATH) $(PLATFORM_LIBS) \
+		-o prototypes/prototype_dynamo_v2
+
 ## ---- Targets below, added by project-manager briefs ----
