@@ -20,6 +20,7 @@ import build_population_report
 import charts
 import mpl_charts
 import output_charts
+import plot_conditioning_dag
 import population_charts as charts_pop
 import population_data as data_pop
 from data import REPO_ROOT, load_config, load_data, resolve, valid_tracts
@@ -29,6 +30,13 @@ from output_data import (
     reconstruct_all, solved_rank_probability_data, solved_rank_probability_stats,
 )
 import render
+
+# PMD-021: config id -> plot_conditioning_dag.plot_dynamo() version string. Only
+# the two `*_full_*` Dynamo configs get a methodology/DAG slide -- Siesta's own
+# DAG (plot_siesta()) is the sparse "nothing downstream" case and isn't wired
+# into any report deck by this brief (see PMD-021's Non-goals).
+# PMD-024: + dynamo_v021 (v0.2.1, PMD-023).
+DYNAMO_DAG_VERSION = {"dynamo_v011": "v0.1.1", "dynamo_v020": "v0.2.0", "dynamo_v021": "v0.2.1"}
 
 
 def relpath(path, md_dir):
@@ -134,6 +142,31 @@ def build_input_sections(cfg, schema, assets_dir, md_dir):
             render.embed_image(relpath(page_png, md_dir)),
         ))
 
+    return sections
+
+
+def build_methodology_sections(cfg, assets_dir, md_dir):
+    """Conditioning-DAG slide (PMD-021) -- documents the pipeline *structure*
+    (which attribute conditions on which parents/geography), so it's placed
+    right after Input and before Output/Population, same reasoning as every
+    other section function's own placement in main(). Saves the DAG PNG into
+    this config's own pdf_assets/<cfg id>/ dir (not paper/figures/, which is
+    the LaTeX paper's separate asset path) via plot_conditioning_dag's own
+    parameterized plot_dynamo(), not a duplicated copy of its drawing logic."""
+    version = DYNAMO_DAG_VERSION[cfg["id"]]
+    label = cfg["short_label"]
+    sections = [render.slide(f"# Methodology &mdash; {label}", "", section=True)]
+
+    dag_png = plot_conditioning_dag.plot_dynamo(
+        version=version, out_path=assets_dir / f"{cfg['id']}_conditioning_dag.png",
+    )
+    sections.append(render.slide(
+        f"## Methodology &mdash; {label} &mdash; conditioning DAG",
+        render.embed_image(relpath(dag_png, md_dir)),
+        '<p class="note">Node = assigned attribute K_i; edge = membership in pa(K_i) '
+        "(theory/T-013). Dashed annotations mark documented, unresolved data gaps, "
+        "not silent omissions.</p>",
+    ))
     return sections
 
 
@@ -433,12 +466,25 @@ def main():
     assets_dir = md_dir / "pdf_assets" / cfg["id"]
     assets_dir.mkdir(parents=True, exist_ok=True)
 
-    sections = (build_input_sections(cfg, schema, assets_dir, md_dir)
-                + build_output_sections(cfg, schema, assets_dir, md_dir))
+    sections = build_input_sections(cfg, schema, assets_dir, md_dir)
+    sections += build_output_sections(cfg, schema, assets_dir, md_dir)
+
+    # PMD-022: Methodology (conditioning DAG) moved here, right before
+    # Validation -- narratively it documents *how* each attribute is
+    # assigned (its parent set/ladder), which belongs immediately ahead of
+    # the pages that check that assignment against its own ground truth,
+    # not ahead of Output's household-solve fidelity content (a different
+    # kind of "ground truth" -- input demand vs. solved allocation, not
+    # attribute vs. source table). Only emitted when Validation itself will
+    # be (same `has_population_data` gate, right below) -- no Methodology
+    # slide for a config with no Validation section to precede.
+    has_population = build_population_report.has_population_data(cfg)
+    if has_population and cfg["id"] in DYNAMO_DAG_VERSION:
+        sections += build_methodology_sections(cfg, assets_dir, md_dir)
 
     # RPM-004's Validation section -- same config-field gate as the HTML
     # path (build_full_report.py), not an `id == "dynamo"` special-case.
-    if build_population_report.has_population_data(cfg):
+    if has_population:
         sections += build_population_sections(cfg, schema, assets_dir, md_dir)
 
     # No Bokeh resources to embed for this deck -- every chart is a static

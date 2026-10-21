@@ -1068,22 +1068,53 @@ COLUMN_GROUND_TRUTH_FUNCS["od_matrix"] = od_matrix_ground_truth_comparison
 COLUMN_GROUND_TRUTH_FUNCS["schedules"] = schedule_ground_truth_comparison
 
 
-def _chi2_sf_wilson_hilferty(x, k):
-    """Approximate chi-square upper-tail p-value (survival function) via the
-    Wilson-Hilferty cube-root normal approximation -- avoids a scipy
-    dependency (same reasoning as _rankdata/_earth_movers_distance above; no
-    scipy anywhere in this codebase). Accurate to a few parts in 1e3 for
-    k >= ~5, coarser (still a reasonable order-of-magnitude check, not a
-    rigorous p-value) for very small k -- reported as "approx." in the stats
-    table, not silently presented as exact."""
-    if k <= 0:
-        return None
-    z = ((x / k) ** (1 / 3) - (1 - 2 / (9 * k))) / math.sqrt(2 / (9 * k))
-    return 0.5 * math.erfc(z / math.sqrt(2))  # upper tail: 1 - Phi(z)
+def distribution_divergences(expected, actual):
+    """KL divergence D_KL(P || Q) and Jensen-Shannon distance between two
+    count vectors over the same categories (PMD-024 S3), both in bits (log2).
+
+    P = expected / sum(expected) (ground truth, the reference), Q = actual /
+    sum(actual) (synthetic). KL is "information lost by using the synthetic
+    distribution in place of the true one", summed over categories with P > 0
+    (0 log 0 = 0). If some category has P > 0 and Q = 0, KL is +inf -- NOT
+    smoothed away; `kl_absent_categories` counts those categories.
+
+    JS distance = sqrt(JSD), JSD = 1/2 D_KL(P||M) + 1/2 D_KL(Q||M), M = (P+Q)/2,
+    base 2: symmetric, always finite, bounded in [0, 1]. This is the distance
+    (square root), not the divergence.
+
+    numpy only (no scipy anywhere in this codebase, same reasoning as
+    _rankdata/_earth_movers_distance). The 0 log 0 convention is applied by
+    boolean masking -- only the masked entries are ever divided/logged -- not
+    by np.where, which evaluates both branches eagerly (see the errstate note
+    in count_comparison_stats). Returns dict(kl_bits, kl_absent_categories,
+    js_distance); all None if either total is 0 (no distribution to compare)."""
+    p = np.asarray(expected, dtype=float)
+    q = np.asarray(actual, dtype=float)
+    sp, sq = p.sum(), q.sum()
+    if sp <= 0 or sq <= 0:
+        return dict(kl_bits=None, kl_absent_categories=None, js_distance=None)
+    p = p / sp
+    q = q / sq
+
+    support = p > 0
+    absent = support & (q <= 0)
+    n_absent = int(absent.sum())
+    if n_absent:
+        kl = math.inf
+    else:
+        kl = float(np.sum(p[support] * np.log2(p[support] / q[support])))
+        kl = max(kl, 0.0)  # clamp float round-off (KL >= 0 analytically)
+
+    m = 0.5 * (p + q)
+    mp, mq = p > 0, q > 0  # m > 0 wherever p > 0 or q > 0
+    jsd = 0.5 * float(np.sum(p[mp] * np.log2(p[mp] / m[mp]))) \
+        + 0.5 * float(np.sum(q[mq] * np.log2(q[mq] / m[mq])))
+    jsd = min(max(jsd, 0.0), 1.0)  # clamp float round-off into [0, 1]
+    return dict(kl_bits=kl, kl_absent_categories=n_absent, js_distance=math.sqrt(jsd))
 
 
 def count_comparison_stats(category, x, y):
-    """Aggregate (chi-square goodness-of-fit, total normalized error,
+    """Aggregate (KL divergence + Jensen-Shannon distance, total normalized error,
     worst-category relative error) stats for a per-(tract, category) count
     comparison (_tract_count_pairs' / family_type_tract_count_comparison's
     output) -- computed on NATIONAL per-category totals (summed across every
@@ -1096,12 +1127,12 @@ def count_comparison_stats(category, x, y):
     actual = agg["actual"].to_numpy()
     categories = agg["category"].to_list()
 
-    # Chi-square terms guard expected == 0 (a category with a genuinely ~0
-    # national rate contributes 0, not a division error).
-    nonzero = expected > 0
-    chi2 = float(np.sum((actual[nonzero] - expected[nonzero]) ** 2 / expected[nonzero]))
-    dof = int(nonzero.sum()) - 1
-    p_value = _chi2_sf_wilson_hilferty(chi2, dof) if dof > 0 else None
+    # PMD-024: effect-size divergences on the normalised national totals
+    # replace the chi-square statistic + Wilson-Hilferty p-value (with N ~ 1e7
+    # any non-zero discrepancy was "significant", so the p-value said nothing
+    # about how close the distributions are; the bare chi2 grows with N and
+    # isn't comparable across measurements).
+    div = distribution_divergences(expected, actual)
 
     total_expected = float(expected.sum())
     total_abs_error = float(np.sum(np.abs(actual - expected)))
@@ -1123,7 +1154,7 @@ def count_comparison_stats(category, x, y):
         worst_rel_error_pct = float(rel_errors[worst_idx]) * 100.0
 
     # Pearson r / Spearman rho on the raw per-(tract, category) PAIRS (x, y
-    # as passed in -- not the national per-category totals chi2/total_error_pct
+    # as passed in -- not the national per-category totals KL/JS/total_error_pct
     # above use) -- same point-level granularity as comparison_stats' own
     # probability-panel numbers, just on counts instead. EMD deliberately
     # not carried over here: it's a probability-space metric (mean gap
@@ -1133,7 +1164,9 @@ def count_comparison_stats(category, x, y):
     point_stats = comparison_stats(x, y)
 
     return dict(
-        n_categories=len(categories), chi2=chi2, dof=dof, p_value=p_value,
+        n_categories=len(categories),
+        kl_bits=div["kl_bits"], kl_absent_categories=div["kl_absent_categories"],
+        js_distance=div["js_distance"],
         total_expected=total_expected, total_error_pct=total_error_pct,
         worst_category=worst_category, worst_rel_error_pct=worst_rel_error_pct,
         pearson_r=point_stats["pearson_r"], spearman_rho=point_stats["spearman_rho"],

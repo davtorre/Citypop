@@ -9,6 +9,7 @@ population_data.py's own Part C docstring for why this exists and what it
 answers). See population_data.py for the shared data prep all three build on.
 """
 
+import math
 import numpy as np
 from bokeh.layouts import column, row
 from bokeh.models import (
@@ -405,6 +406,24 @@ def column_ground_truth_stats_md(comparisons):
     return "\n".join(lines) + "\n"
 
 
+def _fmt_kl(count_stats):
+    """KL to 4 significant figures; +inf is rendered with the number of
+    categories that carry ground-truth mass but are absent in synthetic."""
+    kl = count_stats["kl_bits"]
+    if kl is None:
+        return "n/a"
+    if math.isinf(kl):
+        k = count_stats["kl_absent_categories"]
+        return f"&infin; ({k} {'category' if k == 1 else 'categories'} absent in synthetic)"
+    return _sig4(kl)
+
+
+def _sig4(v):
+    """4 significant figures, trailing zeros kept (0.006420, not 0.00642);
+    an exact 0 prints as 0."""
+    return "0" if v == 0 else f"{v:#.4g}".rstrip(".")
+
+
 def measurement_stats_md(prob_stats, count_stats):
     """Combined metrics table for one measurement's validation page (sits in
     the third of three side-by-side columns, next to the probability and
@@ -427,9 +446,12 @@ def measurement_stats_md(prob_stats, count_stats):
     csr = f"{count_stats['spearman_rho']:.4f}" if count_stats["spearman_rho"] is not None else "n/a"
     lines.append(f"| Pearson r (count) | {cpr} |")
     lines.append(f"| Spearman &rho; (count) | {csr} |")
-    lines.append(f"| Chi-square (count, dof={count_stats['dof']}) | {count_stats['chi2']:.2f} |")
-    p = f"{count_stats['p_value']:.4g}" if count_stats["p_value"] is not None else "n/a"
-    lines.append(f"| p-value (count, approx., Wilson&ndash;Hilferty) | {p} |")
+    # PMD-024: KL / Jensen-Shannon distance (national per-category totals,
+    # base 2) replace the chi-square statistic and its approximate p-value.
+    lines.append(f"| KL divergence D<sub>KL</sub>(truth&Vert;synthetic) (count, bits) | "
+                 f"{_fmt_kl(count_stats)} |")
+    js = _sig4(count_stats["js_distance"]) if count_stats["js_distance"] is not None else "n/a"
+    lines.append(f"| Jensen&ndash;Shannon distance (count, base 2) | {js} |")
     tep = f"{count_stats['total_error_pct']:.2f}%" if count_stats["total_error_pct"] is not None else "n/a"
     lines.append(f"| Total normalized error (count) | {tep} |")
     # "Worst category (count)" row removed on request -- worst_category/
