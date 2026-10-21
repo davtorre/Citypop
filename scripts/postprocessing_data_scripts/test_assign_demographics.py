@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for assign_demographics.py (PMD-016, extended by PMD-017 §A).
+"""Unit tests for assign_demographics.py (PMD-016, extended by PMD-017 §A, PMD-018, PMD-020).
 Stdlib unittest only -- no pytest, no new deps.
 
 Run with:
@@ -20,6 +20,8 @@ from assign_demographics import (  # noqa: E402
     build_age_sex_geo_pools, assign_education_level, verify_education_null_pattern,
     verify_employed_only_null_pattern, verify_placeholder_excluded,
     EDU_TIER_DESO, EDU_TIER_KOMMUN, EDU_TIER_NATIONAL, PLACEHOLDER_CODE,
+    derive_ssyk1, derive_edu_level_j2, build_j2_pools, assign_income_band_j2,
+    J2_TIER_DESO, J2_TIER_KOMMUN, J2_TIER_NATIONAL, J2_TIER_NATIONAL_NO_SSYK,
     run, parse_args, CHILD_AGE_BANDS,
 )
 
@@ -294,6 +296,158 @@ class TestVerifyPlaceholderExcluded(unittest.TestCase):
             verify_placeholder_excluded(final, "occupation_code")
 
 
+class TestDeriveSsyk1(unittest.TestCase):
+    def test_first_char_of_occupation_code_when_non_null(self):
+        df = pl.DataFrame({"occupation_code": ["351", "111", "227"], "age": [35, 22, 61]})
+        out = derive_ssyk1(df)
+        self.assertEqual(out["ssyk1_derived"].to_list(), ["3", "1", "2"])
+
+    def test_placeholder_code_when_occupation_code_null_and_age_ge_15(self):
+        """Corrected this session (not the brief's literal 'none'-unconditionally text): J2's own
+        ssyk1=='none' only ever occurs on the under-15 age bands; not-employed *adults* are coded
+        ssyk1=='0' (PLACEHOLDER_CODE) there -- re-verified directly against the real file. See
+        derive_ssyk1's docstring and PMD-020's run summary for the full before/after numbers."""
+        df = pl.DataFrame({"occupation_code": [None, None], "age": [16, 70]}, schema={"occupation_code": pl.Utf8, "age": pl.Int64})
+        out = derive_ssyk1(df)
+        self.assertEqual(out["ssyk1_derived"].to_list(), [PLACEHOLDER_CODE, PLACEHOLDER_CODE])
+
+    def test_none_when_occupation_code_null_and_age_lt_15(self):
+        df = pl.DataFrame({"occupation_code": [None, None], "age": [3, 14]}, schema={"occupation_code": pl.Utf8, "age": pl.Int64})
+        out = derive_ssyk1(df)
+        self.assertEqual(out["ssyk1_derived"].to_list(), ["none", "none"])
+
+
+class TestDeriveEduLevelJ2(unittest.TestCase):
+    def test_unchanged_when_education_level_non_null(self):
+        df = pl.DataFrame({"education_level": ["0", "3", "6"]})
+        out = derive_edu_level_j2(df)
+        self.assertEqual(out["edu_level_j2"].to_list(), ["0", "3", "6"])
+
+    def test_na_when_education_level_null(self):
+        df = pl.DataFrame({"education_level": ["3", None]})
+        out = derive_edu_level_j2(df)
+        self.assertEqual(out["edu_level_j2"].to_list(), ["3", "NA"])
+
+
+class TestBuildJ2Pools(unittest.TestCase):
+    def test_partitions_by_geo_age_sex_edu_ssyk(self):
+        df = pl.DataFrame({
+            "geo_level": ["deso", "deso", "kommun"],
+            "geo_id": ["0114A0010", "0114A0010", "0114"],
+            "age_band": ["35-39", "35-39", "35-39"],
+            "sex": ["M", "M", "M"],
+            "edu_level": ["3", "3", "3"],
+            "ssyk1": ["1", "1", "1"],
+            "emp_income_band": ["d05", "d04", "d06"],
+            "count": [10, 5, 100],
+        })
+        deso_pools, kommun_pools, national_pools, national_no_ssyk_pools = build_j2_pools(df, "emp_income_band")
+        key = ("0114A0010", "35-39", "M", "3", "1")
+        self.assertIn(key, deso_pools)
+        self.assertEqual(deso_pools[key]["emp_income_band"].to_list(), ["d04", "d05"])  # sorted
+        self.assertIn(("0114", "35-39", "M", "3", "1"), kommun_pools)
+        self.assertIn(("35-39", "M", "3", "1"), national_pools)
+        self.assertIn(("35-39", "M", "3"), national_no_ssyk_pools)
+
+    def test_national_pool_aggregates_across_kommun_rows_per_key(self):
+        df = pl.DataFrame({
+            "geo_level": ["kommun", "kommun"],
+            "geo_id": ["0114", "0180"],
+            "age_band": ["35-39", "35-39"],
+            "sex": ["M", "M"],
+            "edu_level": ["3", "3"],
+            "ssyk1": ["1", "1"],
+            "emp_income_band": ["d05", "d05"],
+            "count": [10, 5],
+        })
+        _, _, national_pools, _ = build_j2_pools(df, "emp_income_band")
+        pool = national_pools[("35-39", "M", "3", "1")]
+        self.assertEqual(pool["count"].to_list(), [15])  # summed across both kommuns
+
+    def test_national_no_ssyk_pool_aggregates_across_ssyk_and_kommun(self):
+        """PMD-020's own added 4th rung (build_j2_pools's docstring): dropping ssyk1 from the key
+        must still sum counts correctly across both distinct ssyk1 values and both kommuns."""
+        df = pl.DataFrame({
+            "geo_level": ["kommun", "kommun", "kommun"],
+            "geo_id": ["0114", "0114", "0180"],
+            "age_band": ["35-39", "35-39", "35-39"],
+            "sex": ["M", "M", "M"],
+            "edu_level": ["3", "3", "3"],
+            "ssyk1": ["1", "2", "1"],
+            "emp_income_band": ["d05", "d06", "d05"],
+            "count": [10, 7, 5],
+        })
+        _, _, _, national_no_ssyk_pools = build_j2_pools(df, "emp_income_band")
+        pool = national_no_ssyk_pools[("35-39", "M", "3")]
+        self.assertEqual(pool["count"].sum(), 22)  # 10 + 7 + 5, ssyk1 and geo_id both collapsed
+
+
+class TestAssignIncomeBandJ2(unittest.TestCase):
+    def test_deso_rung_used_when_exact_match_present(self):
+        demand = pl.DataFrame({
+            "_row_id": [0, 1], "census_tract_ID": ["0114A0010", "0114A0010"],
+            "kommun_id": ["0114", "0114"], "age_band": ["35-39", "35-39"], "sex": ["M", "M"],
+            "edu_level_j2": ["3", "3"], "ssyk1_derived": ["1", "1"],
+        })
+        deso_pools = {("0114A0010", "35-39", "M", "3", "1"): pl.DataFrame(
+            {"emp_income_band": ["d05"], "count": [10]}
+        )}
+        rng = np.random.default_rng(1)
+        result, tiers = assign_income_band_j2(rng, demand, deso_pools, {}, {}, {})
+        self.assertEqual(result["income_band"].unique().to_list(), ["d05"])
+        self.assertEqual(tiers[J2_TIER_DESO], 2)
+
+    def test_falls_back_kommun_then_national(self):
+        demand = pl.DataFrame({
+            "_row_id": [0], "census_tract_ID": ["9999Z9999"], "kommun_id": ["9999"],
+            "age_band": ["20-24"], "sex": ["F"], "edu_level_j2": ["2"], "ssyk1_derived": ["0"],
+        })
+        kommun_pools = {("9999", "20-24", "F", "2", "0"): pl.DataFrame(
+            {"emp_income_band": ["d02"], "count": [1]}
+        )}
+        rng = np.random.default_rng(1)
+        result, tiers = assign_income_band_j2(rng, demand, {}, kommun_pools, {}, {})
+        self.assertEqual(result["income_band"].to_list(), ["d02"])
+        self.assertEqual(tiers[J2_TIER_KOMMUN], 1)
+
+        demand2 = pl.DataFrame({
+            "_row_id": [0], "census_tract_ID": ["8888Z8888"], "kommun_id": ["8888"],
+            "age_band": ["0-4"], "sex": ["M"], "edu_level_j2": ["NA"], "ssyk1_derived": ["none"],
+        })
+        national_pools = {("0-4", "M", "NA", "none"): pl.DataFrame(
+            {"emp_income_band": ["none"], "count": [1]}
+        )}
+        result2, tiers2 = assign_income_band_j2(rng, demand2, {}, {}, national_pools, {})
+        self.assertEqual(result2["income_band"].to_list(), ["none"])
+        self.assertEqual(tiers2[J2_TIER_NATIONAL], 1)
+
+    def test_falls_back_to_national_no_ssyk_when_5key_national_missing(self):
+        """PMD-020's own added 4th rung: a small real-data residual (small-cell-suppressed
+        combinations) has no match even at the full-key national rung -- verified this session
+        against the real age_sex_edu_occ_income.parquet (2,281 of 10,365,111 rows, 0.022%)."""
+        demand = pl.DataFrame({
+            "_row_id": [0], "census_tract_ID": ["7777Z7777"], "kommun_id": ["7777"],
+            "age_band": ["30-34"], "sex": ["F"], "edu_level_j2": ["5"], "ssyk1_derived": ["7"],
+        })
+        national_pools = {}  # no exact (age_band, sex, edu_level_j2, ssyk1_derived) match anywhere
+        national_no_ssyk_pools = {("30-34", "F", "5"): pl.DataFrame(
+            {"emp_income_band": ["d06"], "count": [1]}
+        )}
+        rng = np.random.default_rng(1)
+        result, tiers = assign_income_band_j2(rng, demand, {}, {}, national_pools, national_no_ssyk_pools)
+        self.assertEqual(result["income_band"].to_list(), ["d06"])
+        self.assertEqual(tiers[J2_TIER_NATIONAL_NO_SSYK], 1)
+
+    def test_raises_when_even_national_no_ssyk_pool_missing(self):
+        demand = pl.DataFrame({
+            "_row_id": [0], "census_tract_ID": ["9999Z9999"], "kommun_id": ["9999"],
+            "age_band": ["99-99"], "sex": ["M"], "edu_level_j2": ["9"], "ssyk1_derived": ["9"],
+        })
+        rng = np.random.default_rng(1)
+        with self.assertRaises(AssertionError):
+            assign_income_band_j2(rng, demand, {}, {}, {}, {})
+
+
 class TestRunIntegration(unittest.TestCase):
     """Small end-to-end fixture exercising run() directly -- same discipline as
     PMD-012/PMD-013's own integration tests, covering the identical two bug
@@ -311,6 +465,7 @@ class TestRunIntegration(unittest.TestCase):
         self.occupation_path = Path(self.tmpdir) / "occupation.parquet"
         self.industry_path = Path(self.tmpdir) / "industry.parquet"
         self.working_status_path = Path(self.tmpdir) / "working_status.parquet"
+        self.j2_path = Path(self.tmpdir) / "age_sex_edu_occ_income.parquet"
         self.out_path = Path(self.tmpdir) / "out.parquet"
 
         pl.DataFrame({
@@ -366,11 +521,29 @@ class TestRunIntegration(unittest.TestCase):
             "geo_level": ["deso"], "geo_id": ["0114A0010"], "sector": ["ms_01"], "count": [10],
         }).write_parquet(self.working_status_path)
 
+        # age_sex_edu_occ_income.parquet (J2, PMD-020) -- deso-level exact match for all 4 fixture
+        # rows: the child (age=3 -> '0-4'/F/edu 'NA'/ssyk1 'none') deterministically gets 'none'
+        # (mirroring §0's real-data finding); the three age>=15 rows get real d0x codes keyed on
+        # their already-assigned education_level/occupation_code (35/M -> edu '3', occupation
+        # '111' -> ssyk1 '1'; 40/M -> edu '4', ssyk1 '1'; 45/F -> edu '2', unemployed -> ssyk1 '0'
+        # -- PLACEHOLDER_CODE, per derive_ssyk1's corrected null-handling, NOT 'none': J2 itself
+        # only ever uses 'none' on the under-15 age bands, confirmed against the real file).
+        pl.DataFrame({
+            "geo_level": ["deso"] * 4,
+            "geo_id": ["0114A0010"] * 4,
+            "age_band": ["0-4", "35-39", "40-44", "45-49"],
+            "sex": ["F", "M", "M", "F"],
+            "edu_level": ["NA", "3", "4", "2"],
+            "ssyk1": ["none", "1", "1", "0"],
+            "emp_income_band": ["none", "d05", "d07", "d03"],
+            "count": [100, 10, 10, 10],
+        }).write_parquet(self.j2_path)
+
     def tearDown(self):
         import shutil
         shutil.rmtree(self.tmpdir, ignore_errors=True)
 
-    def _args(self):
+    def _args(self, use_j2=False):
         argv = [
             "--seed", "1",
             "--population-input", str(self.pop_path),
@@ -384,6 +557,8 @@ class TestRunIntegration(unittest.TestCase):
             "--professional-condition-parquet", str(Path(self.tmpdir) / "does_not_exist.parquet"),
             "--output", str(self.out_path),
         ]
+        if use_j2:
+            argv += ["--age-sex-edu-occ-income-parquet", str(self.j2_path)]
         return parse_args(argv)
 
     def test_run_produces_expected_columns_and_row_count(self):
@@ -426,6 +601,48 @@ class TestRunIntegration(unittest.TestCase):
         out = pl.read_parquet(self.out_path)
         self.assertEqual(out.height, 4)
         self.assertFalse(any(c.endswith("_right") for c in out.columns))
+
+    def test_run_with_j2_flag_uses_richer_ladder_and_matches_fixture(self):
+        """PMD-020: --age-sex-edu-occ-income-parquet wires in the richer 5-key ladder, computed
+        after education_level/occupation_code -- exercises the reordered run() sequence end to
+        end, not just the pure ladder functions above."""
+        run(self._args(use_j2=True))
+        out = pl.read_parquet(self.out_path)
+        self.assertEqual(out.height, 4)
+        self.assertEqual(out.filter(pl.col("income_band").is_null()).height, 0)
+        # every row's income_band_tier is the PMD-020 J2 vocabulary, never the old PMD-016 one.
+        self.assertEqual(set(out["income_band_tier"].unique().to_list()), {J2_TIER_DESO})
+        by_age = {r["age"]: r["income_band"] for r in out.iter_rows(named=True)}
+        # deterministic "none" for the under-15 row -- mirrors §0's real-data finding that J2's
+        # under-15 cell is degenerate (edu_level_j2="NA", ssyk1_derived="none" -> emp_income_band
+        # always "none"), instead of the old ladder's real d01..d10 extrapolated draw.
+        self.assertEqual(by_age[3], "none")
+        # age>=15 rows get the fixture's own edu/occupation-keyed bands, not just any d0x value.
+        self.assertEqual(by_age[35], "d05")
+        self.assertEqual(by_age[40], "d07")
+        self.assertEqual(by_age[45], "d03")
+
+    def test_run_without_j2_flag_keeps_old_geo_only_ladder(self):
+        """Default (flag omitted) behavior must stay exactly PMD-016's -- required by the brief so
+        v0.1.1-shaped runs (no J2 table to point at) are unaffected."""
+        run(self._args(use_j2=False))
+        out = pl.read_parquet(self.out_path)
+        # old ladder's tier vocabulary (build_geo_pools/assign_geo_marginal's default
+        # tier_prefix="income_band"), never the PMD-020 J2 one.
+        self.assertEqual(set(out["income_band_tier"].unique().to_list()), {"deso_income_band"})
+        # the old geo-only ladder draws from {d01, d02} regardless of age, including the under-15
+        # row -- exactly the extrapolation §0/§3 document (contrast with the J2-flag test above,
+        # where the same row deterministically gets "none" instead).
+        child_income = out.filter(pl.col("age") == 3)["income_band"].item()
+        self.assertIn(child_income, {"d01", "d02"})
+
+    def test_rerun_with_j2_flag_against_own_output_does_not_crash_or_duplicate_columns(self):
+        run(self._args(use_j2=True))
+        run(self._args(use_j2=True))  # population-input now already carries income_band etc.
+        out = pl.read_parquet(self.out_path)
+        self.assertEqual(out.height, 4)
+        self.assertFalse(any(c.endswith("_right") for c in out.columns))
+        self.assertEqual(set(out["income_band_tier"].unique().to_list()), {J2_TIER_DESO})
 
 
 if __name__ == "__main__":

@@ -65,6 +65,19 @@ Consequences, worked out per column in the module body below:
     diagnostic record) and verify_placeholder_excluded()/verify_employed_
     only_null_pattern() for PMD-018's own verification.
 
+PMD-020 (v0.2.0-only, opt-in via --age-sex-edu-occ-income-parquet): income_band can optionally be
+drawn from the new age_sex_edu_occ_income.parquet joint table (J2) instead of the PMD-016
+geography-only ladder above -- a 5-key parent set (deso/kommun/national x age_band x sex x
+edu_level x ssyk1) instead of geography alone. Two new join keys are derived from columns this
+script already assigns: ssyk1_derived (first char of occupation_code, "none" if not employed) and
+edu_level_j2 (education_level as-is, "NA" if null/age<15). Because both source columns must already
+exist on the working frame, this ladder runs *after* the education_level and occupation_code/
+industry_code blocks below, not in income_band's/employment_status's old early position --
+employment_status/education_level/occupation_code/industry_code themselves are untouched by this
+flag. When the flag is omitted (default), income_band/income_band_tier keep their exact PMD-016
+geo-only behavior -- this script is shared with v0.1.1-shaped runs, which have no J2 table to point
+at. See briefs/PMD-020.md for the full spec and required verification.
+
 Depends on PMD-012's output (activity/od_key already on the population
 table, needed for the occupation/industry employed-only scoping check).
 Pure postprocessing: does not touch prototype_dynamo.c, the Makefile, or
@@ -139,6 +152,14 @@ OWN_COLS = PMD016_COLS + PMD017_COLS + PMD018_COLS
 CHILD_AGE_BANDS = ("0-4", "5-9", "10-14")
 EDU_TIER_DESO, EDU_TIER_KOMMUN, EDU_TIER_NATIONAL = "deso_edu", "kommun_edu", "national_edu_fallback"
 PLACEHOLDER_CODE = "0"  # PMD-018 §2: excluded from the occupation/industry sampling pool
+# PMD-020: income_band's richer J2 ladder tier vocabulary -- deliberately distinct from the old
+# deso_income_band/kommun_income_band/national_income_band_fallback names (build_geo_pools/
+# assign_geo_marginal's own tier_prefix="income_band" default), since the parent set changed.
+J2_TIER_DESO, J2_TIER_KOMMUN, J2_TIER_NATIONAL = "deso_j2", "kommun_j2", "national_j2_fallback"
+# 4th rung, added after re-verifying against the real J2 file (see build_j2_pools's docstring): the
+# brief's own 3-rung spec leaves a small real-data residual (small-cell-suppressed combinations)
+# unmatched even at national -- this drops ssyk1_derived from the key as a last resort.
+J2_TIER_NATIONAL_NO_SSYK = "national_j2_no_ssyk_fallback"
 
 log = logging.getLogger("assign_demographics")
 
@@ -351,6 +372,164 @@ def verify_education_null_pattern(final, n_adult_expected, n_child_expected):
               n_adult_expected, n_child_expected)
 
 
+# ── income_band richer ladder against age_sex_edu_occ_income.parquet (PMD-020, v0.2.0-only, ──
+# ── opt-in via --age-sex-edu-occ-income-parquet) -- runs after education_level/occupation_code ──
+# ── are already assigned, since both derivations below read those columns. ────────────────────
+
+def derive_ssyk1(df):
+    """df: any DataFrame carrying occupation_code (string, nullable -- PMD-018's own 3-digit-SSYK
+    domain, null on non-'employed' rows) and age (int). Returns df with an added ssyk1_derived
+    column: the first character of occupation_code where non-null (e.g. '351' -> '3'); where null,
+    PLACEHOLDER_CODE ('0') for age>=15 rows, 'none' for age<15 rows.
+
+    **Corrected this session against the brief's own literal §1 text** (which reads 'none'
+    unconditionally on null occupation_code) -- re-verifying against the actual loaded
+    age_sex_edu_occ_income.parquet (per the brief's own "re-verify, don't assume" §0 instruction)
+    showed the unconditional version is wrong, not just a style choice: at every geo_level, J2's own
+    ssyk1=='none' occurs *only* on the three under-15 age bands (the degenerate cell §0 already
+    describes); not-employed *adults* are instead coded ssyk1=='0' there -- the same PLACEHOLDER_CODE
+    PMD-016/PMD-017/PMD-018 already established as occupation_code/industry_code's own not-employed
+    marker throughout this pipeline. Deriving ssyk1_derived='none' unconditionally on null leaves
+    3,395,902 population rows (essentially every age>=15 non-employed row) with no match at *any*
+    ladder rung, national fallback included -- confirmed by joining the derived keys against J2's own
+    domain before adopting this fix. See PMD-020's run summary (appended to briefs/PMD-020.md) for
+    the full before/after numbers."""
+    return df.with_columns(
+        pl.when(pl.col("occupation_code").is_not_null())
+        .then(pl.col("occupation_code").str.slice(0, 1))
+        .when(pl.col("age") < 15)
+        .then(pl.lit("none"))
+        .otherwise(pl.lit(PLACEHOLDER_CODE))
+        .alias("ssyk1_derived")
+    )
+
+
+def derive_edu_level_j2(df):
+    """df: any DataFrame carrying education_level (string, nullable -- PMD-017 §A's own '0'..'6'
+    domain, null on age<15 rows). Returns df with an added edu_level_j2 column: education_level
+    unchanged where non-null (already the same string coding age_sex_edu_occ_income.parquet uses,
+    re-verified against the live files this session -- both are '0'..'6'), 'NA' where null,
+    matching that table's own null-coding convention for edu_level."""
+    return df.with_columns(
+        pl.when(pl.col("education_level").is_null())
+        .then(pl.lit("NA"))
+        .otherwise(pl.col("education_level"))
+        .alias("edu_level_j2")
+    )
+
+
+def build_j2_pools(df, value_col):
+    """df: [geo_level, geo_id, age_band, sex, edu_level, ssyk1, value_col, count] --
+    age_sex_edu_occ_income.parquet's own schema. Returns (deso_pools, kommun_pools,
+    national_pools, national_no_ssyk_pools): deso_pools/kommun_pools are dicts
+    (geo_id, age_band, sex, edu_level, ssyk1) -> sorted (value_col, count) DataFrame;
+    national_pools is a dict (age_band, sex, edu_level, ssyk1) -> sorted (value_col, count)
+    DataFrame, aggregated across every kommun-level row for that key (sort-before-shuffle
+    discipline, same as every prior brief). Generalizes build_age_sex_geo_pools's 2-key
+    (age_band, sex) non-geo group to J2's 4-key (age_band, sex, edu_level, ssyk1) group, per
+    PMD-020 §1.
+
+    national_no_ssyk_pools is an *additional* rung beyond the brief's own 3-rung spec, added this
+    session after re-verification against the real data (see derive_ssyk1's docstring): a small
+    residual (2,281 of 10,365,111 population rows, 0.022% -- small-cell-suppressed real
+    (age_band, sex, edu_level, ssyk1) combinations, overwhelmingly among *employed* adults with
+    uncommon education/occupation pairings) has no match even at the full-key national rung. It's a
+    dict (age_band, sex, edu_level) -> sorted (value_col, count) DataFrame, aggregated across every
+    kommun-level row for that 3-key group (ssyk1 dropped), used only as the last-resort rung when
+    the 5-key/4-key/3-key (deso/kommun/national) rungs above all miss."""
+    key_cols = ["age_band", "sex", "edu_level", "ssyk1"]
+    deso_df = df.filter(pl.col("geo_level") == "deso").sort(["geo_id"] + key_cols + [value_col])
+    deso_pools = deso_df.partition_by(["geo_id"] + key_cols, maintain_order=True, as_dict=True)
+
+    kommun_df = df.filter(pl.col("geo_level") == "kommun").sort(["geo_id"] + key_cols + [value_col])
+    kommun_pools = kommun_df.partition_by(["geo_id"] + key_cols, maintain_order=True, as_dict=True)
+
+    national_df = (
+        kommun_df.group_by(key_cols + [value_col]).agg(pl.col("count").sum())
+        .sort(key_cols + [value_col])
+    )
+    national_pools = national_df.partition_by(key_cols, maintain_order=True, as_dict=True)
+
+    no_ssyk_key_cols = ["age_band", "sex", "edu_level"]
+    national_no_ssyk_df = (
+        kommun_df.group_by(no_ssyk_key_cols + [value_col]).agg(pl.col("count").sum())
+        .sort(no_ssyk_key_cols + [value_col])
+    )
+    national_no_ssyk_pools = national_no_ssyk_df.partition_by(
+        no_ssyk_key_cols, maintain_order=True, as_dict=True
+    )
+
+    return deso_pools, kommun_pools, national_pools, national_no_ssyk_pools
+
+
+def assign_income_band_j2(rng, demand, deso_pools, kommun_pools, national_pools, national_no_ssyk_pools):
+    """demand: DataFrame [_row_id, census_tract_ID, kommun_id, age_band, sex, edu_level_j2,
+    ssyk1_derived]. Returns [_row_id, income_band, income_band_tier]. Ladder (PMD-020 §1, plus the
+    extra rung documented on build_j2_pools): exact match on (deso, age_band, sex, edu_level_j2,
+    ssyk1_derived) against J2's deso-level rows first; fall back to J2's kommun-level rows on the
+    same 4 non-geo keys; fall back to J2's national-level rows (geo dropped entirely); fall back
+    further to national rows with ssyk1_derived also dropped (age_band/sex/edu_level_j2 only) for
+    the small real-data residual with no exact national match. Raises (rather than silently
+    defaulting) if even that last rung is empty for a given key -- not expected, re-verified against
+    the real v0.2.0 files (0 rows fall through all four rungs), but defensive per this file's own
+    convention (assign_education_level does the same at its own last rung)."""
+    demand_sorted = demand.sort(
+        ["census_tract_ID", "age_band", "sex", "edu_level_j2", "ssyk1_derived", "_row_id"]
+    )
+    groups = demand_sorted.partition_by(
+        ["census_tract_ID", "age_band", "sex", "edu_level_j2", "ssyk1_derived"],
+        maintain_order=True, as_dict=True,
+    )
+
+    row_ids_out, val_out, tier_out = [], [], []
+    tier_counts = {
+        J2_TIER_DESO: 0, J2_TIER_KOMMUN: 0, J2_TIER_NATIONAL: 0, J2_TIER_NATIONAL_NO_SSYK: 0,
+    }
+    for key in sorted(groups.keys()):
+        tract, age_band, sex, edu_level_j2, ssyk1_derived = key
+        g = groups[key]
+        n = g.height
+        row_ids = g["_row_id"].to_numpy()
+
+        pool = deso_pools.get((tract, age_band, sex, edu_level_j2, ssyk1_derived))
+        if pool is not None and pool.height:
+            tier = J2_TIER_DESO
+        else:
+            kommun_id = tract[:4]
+            pool = kommun_pools.get((kommun_id, age_band, sex, edu_level_j2, ssyk1_derived))
+            if pool is not None and pool.height:
+                tier = J2_TIER_KOMMUN
+            else:
+                pool = national_pools.get((age_band, sex, edu_level_j2, ssyk1_derived))
+                if pool is not None and pool.height:
+                    tier = J2_TIER_NATIONAL
+                else:
+                    pool = national_no_ssyk_pools.get((age_band, sex, edu_level_j2))
+                    if pool is None or not pool.height:
+                        raise AssertionError(
+                            f"PMD-020: (age_band={age_band!r}, sex={sex!r}, "
+                            f"edu_level_j2={edu_level_j2!r}) has zero rows even in the "
+                            f"ssyk1-dropped national-pooled fallback -- age_sex_edu_occ_income."
+                            f"parquet's own national rows (aggregated over ssyk1) should cover "
+                            f"every (age_band, sex, edu_level) combination the population's own "
+                            f"already-assigned columns can produce."
+                        )
+                    tier = J2_TIER_NATIONAL_NO_SSYK
+
+        vals = sample_weighted(rng, pool["emp_income_band"].to_numpy(), pool["count"].to_numpy(), n)
+        row_ids_out.append(row_ids)
+        val_out.append(vals)
+        tier_out.append(np.full(n, tier))
+        tier_counts[tier] += n
+
+    result = pl.DataFrame({
+        "_row_id": np.concatenate(row_ids_out),
+        "income_band": np.concatenate(val_out),
+        "income_band_tier": np.concatenate(tier_out),
+    })
+    return result, tier_counts
+
+
 # ── occupation_code/industry_code ladder (PMD-018 -- employed-only, '0' excluded) ─────────────
 
 def verify_employed_only_null_pattern(final, code_col, tier_col, n_employed_expected, n_non_employed_expected):
@@ -510,12 +689,19 @@ def run(args):
         pl.col("census_tract_ID").str.slice(0, 4).alias("kommun_id")
     )
 
-    income_deso, income_kommun, income_national = build_geo_pools(income_df, "income_band")
-    income_draws, income_tier_counts = assign_geo_marginal(
-        rng, demand, income_deso, income_kommun, income_national,
-        "income_band", "income_band", "income_band_tier",
-    )
-    log.info("income_band tier counts: %s", income_tier_counts)
+    use_j2_income = args.age_sex_edu_occ_income_parquet is not None
+    income_draws, income_tier_counts = None, None
+    if not use_j2_income:
+        income_deso, income_kommun, income_national = build_geo_pools(income_df, "income_band")
+        income_draws, income_tier_counts = assign_geo_marginal(
+            rng, demand, income_deso, income_kommun, income_national,
+            "income_band", "income_band", "income_band_tier",
+        )
+        log.info("income_band tier counts (geo-only ladder, PMD-016): %s", income_tier_counts)
+    else:
+        log.info("PMD-020: --age-sex-edu-occ-income-parquet provided -- skipping the old geo-only "
+                  "income_band ladder here. income_band/income_band_tier will be computed below, "
+                  "after education_level/occupation_code, against the richer J2 ladder instead.")
 
     employment_deso, employment_kommun, employment_national = build_geo_pools(employment_df, "employment_status")
     employment_draws, employment_tier_counts = assign_geo_marginal(
@@ -524,10 +710,10 @@ def run(args):
     )
     log.info("employment_status tier counts: %s", employment_tier_counts)
 
-    if income_draws.height != pop.height or employment_draws.height != pop.height:
+    if (income_draws is not None and income_draws.height != pop.height) or employment_draws.height != pop.height:
         raise AssertionError(
-            f"Draw count mismatch: income={income_draws.height} employment={employment_draws.height} "
-            f"population={pop.height}."
+            f"Draw count mismatch: income={income_draws.height if income_draws is not None else 'N/A'} "
+            f"employment={employment_draws.height} population={pop.height}."
         )
 
     # ── education_level: age×sex×geo ladder, adults-only (PMD-017 §A) ──
@@ -612,6 +798,45 @@ def run(args):
             f"employed={n_employed}."
         )
 
+    # ── income_band (PMD-020): richer J2 ladder, replacing the geo-only draw above -- only when
+    # --age-sex-edu-occ-income-parquet was provided. Ordering constraint (brief §1): depends on
+    # education_level (edu_draws) and occupation_code (occ_draws) already being computed above. ──
+    if use_j2_income:
+        j2_df = pl.read_parquet(args.age_sex_edu_occ_income_parquet)
+        log.info("PMD-020: loaded age_sex_edu_occ_income.parquet (%d rows).", j2_df.height)
+
+        j2_age_bands = sorted(j2_df["age_band"].unique().to_list())
+        j2_edges = parse_age_band_edges(j2_age_bands)
+        log.info("PMD-020: age_sex_edu_occ_income.parquet's own age_band edges (re-derived, not "
+                  "assumed): %s", j2_edges)
+
+        income_demand = (
+            pop.select("_row_id", "census_tract_ID", "sex", "age",
+                       age_band_of_age_expr(j2_edges).alias("age_band"))
+            .with_columns(pl.col("census_tract_ID").str.slice(0, 4).alias("kommun_id"))
+            .join(edu_draws.select("_row_id", "education_level"), on="_row_id", how="left")
+            .join(occ_draws.select("_row_id", "occupation_code"), on="_row_id", how="left")
+        )
+        income_demand = derive_edu_level_j2(income_demand)
+        income_demand = derive_ssyk1(income_demand)
+        if income_demand.filter(pl.col("age_band").is_null()).height:
+            raise AssertionError(
+                "PMD-020: some row(s) got a null age_band from age_sex_edu_occ_income.parquet's own "
+                "edges -- its 18-band domain should be contiguous and fully covering (0..110)."
+            )
+
+        j2_deso, j2_kommun, j2_national, j2_national_no_ssyk = build_j2_pools(j2_df, "emp_income_band")
+        income_draws, income_tier_counts = assign_income_band_j2(
+            rng, income_demand, j2_deso, j2_kommun, j2_national, j2_national_no_ssyk,
+        )
+        log.info("income_band tier counts (PMD-020 richer J2 ladder): %s", income_tier_counts)
+
+        if income_draws.height != pop.height:
+            raise AssertionError(
+                f"PMD-020: income_band (J2 ladder) draw count ({income_draws.height}) != population "
+                f"({pop.height})."
+            )
+
     combined = (
         income_draws.join(employment_draws, on="_row_id")
         .join(edu_draws, on="_row_id", how="left")
@@ -656,6 +881,7 @@ def run(args):
         ind_tier_counts=ind_tier_counts,
         total_rows=final.height,
         income_tier_counts=income_tier_counts,
+        income_ladder=("PMD-020 J2 (5-key)" if use_j2_income else "PMD-016 geo-only"),
         employment_tier_counts=employment_tier_counts,
         edu_feasibility=edu_feasibility,
         zero_code_check=zero_code_check,
@@ -667,9 +893,10 @@ def run(args):
 
 
 def print_run_summary(summary):
-    print("\n=== PMD-016 / PMD-017 §A / PMD-018 run summary ===")
+    print("\n=== PMD-016 / PMD-017 §A / PMD-018 / PMD-020 run summary ===")
     print(f"seed: {summary['seed']}")
     print(f"total rows: {summary['total_rows']:,}")
+    print(f"income_band ladder: {summary['income_ladder']}")
     print("income_band tier counts:")
     for tier, n in summary["income_tier_counts"].items():
         pct = 100.0 * n / summary["total_rows"] if summary["total_rows"] else 0.0
@@ -718,6 +945,13 @@ def parse_args(argv=None):
     p.add_argument("--occupation-parquet", type=Path, default=DEFAULT_OCCUPATION_PARQUET)
     p.add_argument("--industry-parquet", type=Path, default=DEFAULT_INDUSTRY_PARQUET)
     p.add_argument("--working-status-parquet", type=Path, default=DEFAULT_WORKING_STATUS_PARQUET)
+    p.add_argument("--age-sex-edu-occ-income-parquet", type=Path, default=None,
+                    help="PMD-020, v0.2.0-only, opt-in. Path to age_sex_edu_occ_income.parquet "
+                         "(the J2 joint (geo, age_band, sex, edu_level, ssyk1) -> emp_income_band "
+                         "table). When provided, replaces the income_band/income_band_tier draw "
+                         "with PMD-020's richer 5-key ladder instead of the PMD-016 geo-only one; "
+                         "when omitted (default), income_band/income_band_tier are unchanged -- "
+                         "v0.1.1-shaped runs have no such table to point at.")
     p.add_argument("--professional-condition-parquet", type=Path, default=(
         REPO_ROOT / "data" / "dynamo-full-2020-v0.1.1" / "tables" / "professional_condition.parquet"
     ), help="Used only for the §1 premise re-verification / education_level feasibility diagnostic "
