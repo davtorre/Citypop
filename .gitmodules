@@ -1,3 +1,9 @@
 [submodule "deps/ursula"]
 	path = deps/ursula
 	url = https://github.com/davtorre/ursula.git
+[submodule "deps/xiong"]
+	path = deps/xiong
+	url = https://github.com/davtorre/xiong
+[submodule "deps/byeplot"]
+	path = deps/byeplot
+	url = https://github.com/davtorre/byeplot
