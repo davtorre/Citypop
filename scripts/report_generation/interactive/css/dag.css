@@ -1,0 +1,88 @@
+/* RPM-006-D: conditioning DAG (kind "dag.graph"). Tokens fall back to the §2 values. */
+.dag {
+  --dag-accent: var(--accent, #1d4fa3);
+  --dag-anc: #7d9bd2;
+  --dag-edge: var(--ink-2, #4a4f5c);
+  --dag-rule: var(--rule, #dde0e6);
+  --dag-mono: var(--mono, "IBM Plex Mono", ui-monospace, Menlo, monospace);
+  --dag-body: var(--body, "IBM Plex Sans", "Helvetica Neue", Arial, sans-serif);
+  --dag-display: var(--display, "Bricolage Grotesque", "Helvetica Neue", Arial, sans-serif);
+  container-type: inline-size;
+  font-family: var(--dag-body);
+  color: var(--ink, #15171d);
+}
+.dag-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; margin-bottom: 12px; }
+.dag .seg { display: inline-flex; border: 1px solid var(--dag-rule); border-radius: 8px; overflow: hidden; background: var(--card, #fff); }
+.dag .seg button { font: 500 12px/1 var(--dag-mono); letter-spacing: .04em; text-transform: uppercase; padding: 9px 12px;
+  border: 0; background: transparent; color: var(--ink-2, #4a4f5c); cursor: pointer; }
+.dag .seg button[aria-pressed="true"] { background: var(--ink, #15171d); color: #fff; }
+.dag-btn { font: 500 12px/1 var(--dag-mono); letter-spacing: .04em; text-transform: uppercase; padding: 9px 12px;
+  border: 1px solid var(--dag-rule); border-radius: 8px; background: var(--card, #fff); color: var(--ink-2, #4a4f5c); cursor: pointer; }
+.dag-btn:hover { border-color: var(--ink-3, #868b97); color: var(--ink, #15171d); }
+.dag .seg button:focus-visible, .dag-btn:focus-visible { outline: 2px solid var(--warn, #eda100); outline-offset: 2px; }
+.dag-hint { font: 400 12px/1.4 var(--dag-mono); color: var(--ink-3, #868b97); }
+
+.dag-main { display: grid; grid-template-columns: minmax(0, 1fr); gap: 14px; }
+@container (min-width: 1180px) {
+  .dag-main { grid-template-columns: minmax(0, 1fr) 270px; }
+}
+.dag-canvas { min-width: 0; background: var(--card, #fff); border: 1px solid var(--dag-rule); border-radius: 10px; padding: 6px; }
+.dag-svg { display: block; width: 100%; height: auto; user-select: none; -webkit-user-select: none; overflow: visible; }
+.dag-bg { fill: transparent; }
+
+/* Edges */
+.dag-edge-line { fill: none; stroke: var(--dag-edge); stroke-width: 1.2; transition: opacity .15s, stroke .15s; }
+.dag-edge-hit { fill: none; stroke: transparent; stroke-width: 12; pointer-events: stroke; cursor: help; }
+.dag-edge.hover .dag-edge-line { stroke-width: 2.2; }
+.dag.is-dragging .dag-edge-hit { pointer-events: none; }
+
+/* Nodes */
+.dag-node { cursor: grab; touch-action: none; outline: none; }
+.dag-node.dragging { cursor: grabbing; }
+.dag-node-box { stroke-width: 1.4; transition: stroke .15s, stroke-width .15s; }
+.dag-node-label { font: 600 13px var(--dag-body); pointer-events: none; }
+.dag-node-sub { font: 400 10.5px var(--dag-body); pointer-events: none; }
+.dag-node:focus-visible .dag-node-box { stroke: var(--warn, #eda100); stroke-width: 3; }
+
+/* Highlight: active node + parent set in accent, ancestors lighter, rest dimmed. */
+/* Dim box + text only; the opaque backing rect keeps edges hidden behind dimmed boxes. */
+.dag-node-box, .dag-node-label, .dag-node-sub { transition: opacity .15s; }
+.dag-svg.is-hl .dag-node:not(.hl-self):not(.hl-parent):not(.hl-anc) > :not(.dag-node-back) { opacity: .25; }
+.dag-svg.is-hl .dag-edge { opacity: .25; }
+.dag-svg.is-hl .dag-edge.hl-in, .dag-svg.is-hl .dag-edge.hl-anc, .dag-svg.is-hl .dag-edge.hover { opacity: 1; }
+.dag-edge.hl-in .dag-edge-line { stroke: var(--dag-accent); stroke-width: 2.2; }
+.dag-edge.hl-anc .dag-edge-line { stroke: var(--dag-anc); stroke-width: 1.6; stroke-dasharray: 5 3; }
+.dag-node.hl-self .dag-node-box { stroke: var(--dag-accent); stroke-width: 3.2; }
+.dag-node.hl-parent .dag-node-box { stroke: var(--dag-accent); stroke-width: 2.4; }
+.dag-node.hl-anc .dag-node-box { stroke: var(--dag-anc); stroke-width: 2; stroke-dasharray: 5 3; }
+.dag-node.pinned .dag-node-box { stroke-dasharray: none; }
+
+/* Info card */
+.dag-info { background: var(--card, #fff); border: 1px solid var(--dag-rule); border-radius: 10px; padding: 16px 18px; min-height: 120px; }
+.dag-info .eyebrow { font: 500 11px/1 var(--dag-mono); letter-spacing: .14em; text-transform: uppercase; color: var(--dag-accent); }
+.dag.is-pinned .dag-info { border-color: var(--dag-accent); }
+.dag-info-title { font: 700 20px/1.2 var(--dag-display); margin: 8px 0 6px; overflow-wrap: anywhere; }
+.dag-info-class { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--ink-2, #4a4f5c); }
+.dag-info-k { font: 500 11px/1 var(--dag-mono); letter-spacing: .08em; text-transform: uppercase; color: var(--ink-3, #868b97); margin: 14px 0 6px; }
+.dag-info-tags { font: 400 13px/1.9 var(--dag-mono); color: var(--ink-3, #868b97); }
+.dag-info-sub { font: 400 13px/1.45 var(--dag-mono); color: var(--ink-2, #4a4f5c); }
+.dag-info-empty { font-size: 14px; line-height: 1.5; color: var(--ink-2, #4a4f5c); margin: 8px 0 0; }
+.dag .tag { display: inline-block; font: 500 12px/1 var(--dag-mono); letter-spacing: .02em; padding: 5px 7px; border-radius: 4px;
+  background: #e8eef9; color: var(--dag-accent); }
+.dag .tag.dag-tag-anc { background: #f0f3fa; color: #3d5f9e; border: 1px dashed var(--dag-anc); }
+.dag .tag.dag-tag-child { background: #eef0f3; color: var(--ink-2, #4a4f5c); }
+.dag-none { font: 400 12px var(--dag-mono); color: var(--ink-3, #868b97); }
+
+/* Legend + footnote */
+.dag-legend { display: flex; flex-wrap: wrap; gap: 8px 18px; margin-top: 12px; font-size: 13px; color: var(--ink-2, #4a4f5c); }
+.dag-legend-item { display: inline-flex; align-items: center; gap: 7px; }
+.dag-swatch { display: inline-block; width: 18px; height: 12px; border: 1.4px solid; border-radius: 3px; flex: none; }
+.dag-footnote { font: italic 400 12.5px/1.5 var(--dag-body); color: var(--ink-2, #4a4f5c); margin: 10px 0 0; }
+
+/* Fallback tooltip, used only when CP.tooltip is unavailable. */
+.dag-fallback-tip { position: fixed; z-index: 1000; display: none; pointer-events: none; background: var(--ink, #15171d); color: #fff;
+  font: 500 13px/1.3 var(--dag-mono); padding: 7px 9px; border-radius: 6px; }
+/* hub (area) conditioning marker: on nodes and in the legend */
+.dag .dag-hubdot { stroke: #fff; stroke-width: 1.5; }
+.dag .dag-hubdot-key { display: inline-block; width: 9px; height: 9px; border-radius: 50%; }
+.dag .dag-btn[aria-pressed="true"] { background: var(--ink); color: #fff; border-color: var(--ink); }

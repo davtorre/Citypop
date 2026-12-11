@@ -1,0 +1,44 @@
+/* Introduction section (payload_intro.py). */
+.intro-lead p { max-width: 72ch; margin: 0 0 12px; }
+.intro-flow { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-top: 6px; }
+.intro-flow .card { display: flex; flex-direction: column; gap: 8px; padding: 16px 18px; }
+.intro-flow .card p { margin: 0; font-size: 14.5px; line-height: 1.45; }
+.step-n { font: 500 12px/1 var(--mono); letter-spacing: .1em; color: var(--accent); }
+
+.intro-geo { display: flex; flex-direction: column; gap: 8px; }
+.intro-geo-level {
+  display: grid; grid-template-columns: 84px minmax(0, 260px) minmax(0, 1fr); align-items: center; gap: 16px;
+  margin-left: calc(var(--depth) * 28px); padding: 12px 16px;
+  background: var(--card); border: 1px solid var(--rule); border-left: 4px solid var(--accent); border-radius: 8px;
+}
+.intro-geo-level[style*="--depth:0"] { border-left-color: #9a9ea8; }
+.intro-geo-level[style*="--depth:1"] { border-left-color: #7d9bd2; }
+.intro-geo-level[style*="--depth:2"] { border-left-color: #2a78d6; }
+.intro-geo-level[style*="--depth:3"] { border-left-color: var(--accent); }
+.intro-geo-n { font: 700 26px/1 var(--display); color: var(--ink); font-variant-numeric: tabular-nums; }
+.intro-geo-name { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.intro-geo-desc { font-size: 14px; color: var(--ink-2); line-height: 1.45; }
+.intro-aside { font-size: 14px; color: var(--ink-2); margin: 12px 0 0; max-width: 80ch; }
+
+.intro-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+.intro-card { padding: 18px 20px; }
+.intro-card h3 { font: 600 16px/1.3 var(--body); margin: 0 0 8px; color: var(--ink); }
+.intro-card p, .intro-card li { font-size: 14.5px; line-height: 1.5; color: var(--ink-2); margin: 0 0 8px; }
+.intro-card ul { margin: 0; padding-left: 1.1em; }
+.intro-card:last-child { grid-column: 1 / -1; } /* ladder card (last): full width for the diagram */
+.intro-tags { display: flex; flex-wrap: wrap; gap: 6px; }
+
+.intro-ladder { display: flex; align-items: stretch; gap: 8px; margin: 10px 0 4px; flex-wrap: wrap; }
+.intro-rung { flex: 1 1 140px; border: 1px solid var(--rule); border-radius: 8px; padding: 10px 12px; background: var(--paper); }
+.intro-rung:first-child { border-color: var(--accent); background: var(--accent-soft, #e8eef9); }
+.intro-rung-k { font: 500 11px/1 var(--mono); letter-spacing: .1em; text-transform: uppercase; color: var(--ink-3); }
+.intro-rung-name { font: 700 18px/1.2 var(--display); color: var(--ink); margin: 6px 0 2px; }
+.intro-rung-desc { font-size: 13px; color: var(--ink-2); }
+.intro-rung-arrow { align-self: center; font: 400 22px/1 var(--display); color: var(--ink-3); }
+
+@media (max-width: 860px) {
+  .intro-flow, .intro-grid { grid-template-columns: minmax(0, 1fr); }
+  .intro-geo-level { grid-template-columns: 64px minmax(0, 1fr); margin-left: calc(var(--depth) * 12px); }
+  .intro-geo-desc { grid-column: 1 / -1; }
+  .intro-rung-arrow { display: none; }
+}
