@@ -1,0 +1,230 @@
+{
+ "nodes": [
+  {
+   "id": "conf",
+   "type": "text",
+   "x": 0,
+   "y": 0,
+   "width": 320,
+   "height": 170,
+   "color": "#1D70A2",
+   "text": "**household**\ncomposition\nStage 1"
+  },
+  {
+   "id": "tract",
+   "type": "text",
+   "x": 0,
+   "y": 330,
+   "width": 320,
+   "height": 170,
+   "color": "#1D70A2",
+   "text": "**census tract**\nwhere it lives\nStage 1"
+  },
+  {
+   "id": "htype",
+   "type": "text",
+   "x": 380,
+   "y": -240,
+   "width": 320,
+   "height": 170,
+   "color": "#DC143C",
+   "text": "**household type**\n~ microdata 2001\n| composition"
+  },
+  {
+   "id": "member",
+   "type": "text",
+   "x": 380,
+   "y": 0,
+   "width": 320,
+   "height": 170,
+   "color": "#5B6E80",
+   "text": "**sex, age class**\nread off the household"
+  },
+  {
+   "id": "mun",
+   "type": "text",
+   "x": 380,
+   "y": 330,
+   "width": 320,
+   "height": 170,
+   "color": "#5B6E80",
+   "text": "**municipality**\nof the tract"
+  },
+  {
+   "id": "age",
+   "type": "text",
+   "x": 760,
+   "y": 0,
+   "width": 320,
+   "height": 170,
+   "color": "#DC143C",
+   "text": "**integer age**\n~ POSAS 2021\n| mun., sex, class"
+  },
+  {
+   "id": "cond",
+   "type": "text",
+   "x": 1140,
+   "y": 0,
+   "width": 320,
+   "height": 170,
+   "color": "#DC143C",
+   "text": "**condition**\n~ labour 2022\n| mun., sex, band"
+  },
+  {
+   "id": "act",
+   "type": "text",
+   "x": 1520,
+   "y": 0,
+   "width": 360,
+   "height": 170,
+   "color": "#DC143C",
+   "text": "**activity**\nworker: sector\nstudent: school level"
+  },
+  {
+   "id": "dest",
+   "type": "text",
+   "x": 1520,
+   "y": 330,
+   "width": 360,
+   "height": 170,
+   "color": "#DC143C",
+   "text": "**destination**\n~ commuting 2011\n| origin, activity"
+  },
+  {
+   "id": "bld",
+   "type": "text",
+   "x": 1920,
+   "y": 330,
+   "width": 320,
+   "height": 170,
+   "color": "#DC143C",
+   "text": "**building**\n∝ capacity\n| dest., activity"
+  },
+  {
+   "id": "sched",
+   "type": "text",
+   "x": 1920,
+   "y": 0,
+   "width": 340,
+   "height": 170,
+   "color": "#DC143C",
+   "text": "**shift**\nby building sector\n~ uniform"
+  }
+ ],
+ "edges": [
+  {
+   "id": "e1",
+   "fromNode": "conf",
+   "toNode": "htype",
+   "fromSide": "top",
+   "toSide": "left"
+  },
+  {
+   "id": "e2",
+   "fromNode": "conf",
+   "toNode": "member",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e3",
+   "fromNode": "tract",
+   "toNode": "mun",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e4",
+   "fromNode": "member",
+   "toNode": "age",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e5",
+   "fromNode": "mun",
+   "toNode": "age",
+   "fromSide": "right",
+   "toSide": "bottom"
+  },
+  {
+   "id": "e6",
+   "fromNode": "age",
+   "toNode": "cond",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e7",
+   "fromNode": "mun",
+   "toNode": "cond",
+   "fromSide": "right",
+   "toSide": "bottom"
+  },
+  {
+   "id": "e8",
+   "fromNode": "cond",
+   "toNode": "act",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e9",
+   "fromNode": "mun",
+   "toNode": "act",
+   "fromSide": "right",
+   "toSide": "bottom"
+  },
+  {
+   "id": "e10",
+   "fromNode": "act",
+   "toNode": "dest",
+   "fromSide": "bottom",
+   "toSide": "top"
+  },
+  {
+   "id": "e11",
+   "fromNode": "mun",
+   "toNode": "dest",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e12",
+   "fromNode": "dest",
+   "toNode": "bld",
+   "fromSide": "right",
+   "toSide": "left"
+  },
+  {
+   "id": "e13",
+   "fromNode": "act",
+   "toNode": "bld",
+   "fromSide": "right",
+   "toSide": "top"
+  },
+  {
+   "id": "e14",
+   "fromNode": "bld",
+   "toNode": "sched",
+   "fromSide": "top",
+   "toSide": "bottom"
+  },
+  {
+   "id": "e15",
+   "fromNode": "member",
+   "toNode": "cond",
+   "fromSide": "top",
+   "toSide": "top",
+   "label": "sex"
+  },
+  {
+   "id": "e16",
+   "fromNode": "age",
+   "toNode": "act",
+   "fromSide": "top",
+   "toSide": "top",
+   "label": "age"
+  }
+ ]
+}
