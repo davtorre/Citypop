@@ -78,6 +78,31 @@ flag. When the flag is omitted (default), income_band/income_band_tier keep thei
 geo-only behavior -- this script is shared with v0.1.1-shaped runs, which have no J2 table to point
 at. See briefs/PMD-020.md for the full spec and required verification.
 
+PMD-027 (v0.2.2-only, opt-in via --joint-occ-income, requires --age-sex-edu-occ-income-parquet):
+replaces both the area-only occupation draw (as the source of ssyk1) and the PMD-020 income draw
+with ONE joint draw of (ssyk1, income_band) from J2 given (geo, age_band, sex, edu_level_j2, activity
+class), where activity class is 'employed' iff activity == 'employed' (under-15s: 'not_employed').
+Employed agents draw only from J2 rows with ssyk1 '1'..'9'/'unknown', not-employed agents only from
+ssyk1 == 'none'. Ladder DeSO -> kommun -> national -> national without edu (tiers deso_joint/
+kommun_joint/national_joint/national_joint_no_edu), raising if even the last rung is empty. Then
+occupation_code (3-digit) is drawn within the drawn ssyk1 from occupation.parquet (DeSO -> kommun ->
+national, codes starting with that digit only); ssyk1 == 'unknown' -> occupation_code 'unknown'
+(tier ssyk1_unknown, no draw). New columns ssyk1/ssyk1_tier (ssyk1_tier == income_band_tier).
+income_band stays J2's emp_income_band (EMPLOYMENT income, d01..d10 + 'none'). RNG order in this
+mode: employment_status, education_level, joint draw, occupation_code, industry_code -- so
+industry_code (logic unchanged) is a different per-row realisation than a non-joint run with the
+same seed.
+
+PMD-028 (v0.2.3-only, opt-in via --joint-occ-income-activity, requires
+--age-sex-edu-occ-income-parquet, mutually exclusive with --joint-occ-income): same joint draw and
+same tier names as PMD-027, but conditioned on the agent's full 3-class activity
+('employed'/'student'/'unemployed', matched to v0.2.3 J2's own `activity` column) instead of the
+2-class activity_class, and income_band is read from J2's `income_band` column -- TOTAL-income deciles
+d01..d10 (the same definition as income_band.parquet), 'none' only for ages 0-14. A pre-v0.2.3 J2
+(emp_income_band, no activity) is rejected. Asserted after the draw: no agent aged 15+ has
+income_band == 'none'; ssyk1 != 'none' exactly on employed agents. occupation_code within ssyk1,
+education_level, employment_status and industry_code are as in PMD-027 (same RNG order).
+
 Depends on PMD-012's output (activity/od_key already on the population
 table, needed for the occupation/industry employed-only scoping check).
 Pure postprocessing: does not touch prototype_dynamo.c, the Makefile, or
@@ -147,7 +172,7 @@ DEFAULT_OUTPUT = DEFAULT_POPULATION_INPUT  # updated in place, matching every pr
 PMD016_COLS = ["income_band", "income_band_tier", "employment_status", "employment_status_tier"]
 PMD017_COLS = ["education_level", "education_level_tier"]
 PMD018_COLS = ["occupation_code", "occupation_tier", "industry_code", "industry_tier"]
-OWN_COLS = PMD016_COLS + PMD017_COLS + PMD018_COLS
+OWN_COLS = PMD016_COLS + PMD017_COLS + PMD018_COLS + ["ssyk1", "ssyk1_tier"]  # last two: PMD-027
 
 CHILD_AGE_BANDS = ("0-4", "5-9", "10-14")
 EDU_TIER_DESO, EDU_TIER_KOMMUN, EDU_TIER_NATIONAL = "deso_edu", "kommun_edu", "national_edu_fallback"
@@ -160,6 +185,23 @@ J2_TIER_DESO, J2_TIER_KOMMUN, J2_TIER_NATIONAL = "deso_j2", "kommun_j2", "nation
 # brief's own 3-rung spec leaves a small real-data residual (small-cell-suppressed combinations)
 # unmatched even at national -- this drops ssyk1_derived from the key as a last resort.
 J2_TIER_NATIONAL_NO_SSYK = "national_j2_no_ssyk_fallback"
+
+# PMD-027 (v0.2.2, opt-in via --joint-occ-income): one joint (ssyk1, income_band) draw from J2 given
+# (geo, age_band, sex, edu_level_j2, activity class), then occupation_code (3-digit) within the drawn
+# ssyk1. v0.2.2's J2 codes ssyk1 as '1'..'9' (employed, known occupation), 'unknown' (employed,
+# occupation missing) and 'none' (not employed, and all under-15s); '0' no longer exists there.
+ACTIVITY_CLASS_EMPLOYED, ACTIVITY_CLASS_NOT_EMPLOYED = "employed", "not_employed"
+SSYK1_DIGITS = tuple(str(d) for d in range(1, 10))
+SSYK1_UNKNOWN, SSYK1_NONE = "unknown", "none"
+EMPLOYED_SSYK1 = SSYK1_DIGITS + (SSYK1_UNKNOWN,)
+JOINT_TIER_DESO, JOINT_TIER_KOMMUN = "deso_joint", "kommun_joint"
+JOINT_TIER_NATIONAL, JOINT_TIER_NATIONAL_NO_EDU = "national_joint", "national_joint_no_edu"
+OCC_SSYK1_TIER_DESO, OCC_SSYK1_TIER_KOMMUN = "deso_occ_ssyk1", "kommun_occ_ssyk1"
+OCC_SSYK1_TIER_NATIONAL, OCC_SSYK1_TIER_UNKNOWN = "national_occ_ssyk1", "ssyk1_unknown"
+# PMD-028 (v0.2.3, opt-in via --joint-occ-income-activity): 3-class activity conditioning, J2's
+# total-income `income_band` column. Tier names are PMD-027's.
+ACTIVITY_CLASSES_3 = ("employed", "student", "unemployed")
+INCOME_NONE = "none"
 
 log = logging.getLogger("assign_demographics")
 
@@ -530,6 +572,299 @@ def assign_income_band_j2(rng, demand, deso_pools, kommun_pools, national_pools,
     return result, tier_counts
 
 
+# ── PMD-027 (v0.2.2, opt-in via --joint-occ-income): joint (ssyk1, income_band) draw from J2, ──
+# ── restricted by activity class, then 3-digit occupation_code within the drawn ssyk1. ─────────
+
+def derive_activity_class(df):
+    """df: any DataFrame carrying activity and age. Adds activity_class: 'employed' iff
+    activity == 'employed' and age >= 15, else 'not_employed' (under-15s are always
+    not_employed, PMD-027 §2a)."""
+    return df.with_columns(
+        pl.when((pl.col("activity") == "employed") & (pl.col("age") >= 15))
+        .then(pl.lit(ACTIVITY_CLASS_EMPLOYED))
+        .otherwise(pl.lit(ACTIVITY_CLASS_NOT_EMPLOYED))
+        .alias("activity_class")
+    )
+
+
+def j2_with_activity_class(j2_df):
+    """Adds activity_class to J2 rows from their ssyk1: '1'..'9'/'unknown' -> employed, 'none' ->
+    not_employed. Raises on any other ssyk1 value (e.g. v0.2.1's '0' placeholder): the joint draw
+    is only defined on v0.2.2's none/unknown coding, so an older J2 must fail here, not silently
+    mis-classify '0' rows."""
+    bad = j2_df.filter(~pl.col("ssyk1").is_in(list(EMPLOYED_SSYK1) + [SSYK1_NONE]))
+    if bad.height:
+        raise AssertionError(
+            f"PMD-027: J2 carries ssyk1 value(s) {sorted(bad['ssyk1'].unique().to_list())} outside "
+            f"{list(EMPLOYED_SSYK1) + [SSYK1_NONE]} -- --joint-occ-income needs v0.2.2's "
+            f"'none'/'unknown' coding (no '0')."
+        )
+    return j2_df.with_columns(
+        pl.when(pl.col("ssyk1") == SSYK1_NONE)
+        .then(pl.lit(ACTIVITY_CLASS_NOT_EMPLOYED))
+        .otherwise(pl.lit(ACTIVITY_CLASS_EMPLOYED))
+        .alias("activity_class")
+    )
+
+
+def build_joint_pools(j2_df, income_col="emp_income_band", classify=None):
+    """j2_df: age_sex_edu_occ_income.parquet's schema [geo_level, geo_id, age_band, sex, edu_level,
+    ssyk1, emp_income_band, count]. Returns (deso_pools, kommun_pools, national_pools,
+    national_no_edu_pools), each a dict key -> sorted [ssyk1, emp_income_band, count] DataFrame:
+      deso/kommun:      (geo_id, age_band, sex, edu_level, activity_class)
+      national:         (age_band, sex, edu_level, activity_class), summed over kommun rows
+      national_no_edu:  (age_band, sex, activity_class), summed over kommun rows
+    Every pool only holds rows of its own activity class, so an employed agent can only draw
+    ssyk1 in '1'..'9'/'unknown' and a not-employed one only 'none'. National is aggregated from
+    kommun rows (same convention as build_j2_pools / build_geo_pools).
+
+    PMD-028: income_col names J2's income column (PMD-027 default 'emp_income_band'; v0.2.3
+    'income_band') and classify the function that adds activity_class to J2 (default
+    j2_with_activity_class, 2-class; v0.2.3 j2_v023_with_activity_class, 3-class). Pool values are
+    then [ssyk1, income_col, count]."""
+    df = (classify or j2_with_activity_class)(j2_df)
+    vals = ["ssyk1", income_col]
+    keys = ["age_band", "sex", "edu_level", "activity_class"]
+
+    def _part(frame, by):
+        frame = frame.sort(by + vals)
+        return frame.select(by + vals + ["count"]).partition_by(by, maintain_order=True, as_dict=True)
+
+    deso_df = df.filter(pl.col("geo_level") == "deso")
+    kommun_df = df.filter(pl.col("geo_level") == "kommun")
+    deso_pools = _part(deso_df, ["geo_id"] + keys)
+    kommun_pools = _part(kommun_df, ["geo_id"] + keys)
+    national_pools = _part(kommun_df.group_by(keys + vals).agg(pl.col("count").sum()), keys)
+    no_edu = ["age_band", "sex", "activity_class"]
+    national_no_edu_pools = _part(kommun_df.group_by(no_edu + vals).agg(pl.col("count").sum()), no_edu)
+    return deso_pools, kommun_pools, national_pools, national_no_edu_pools
+
+
+def assign_joint_ssyk1_income(rng, demand, deso_pools, kommun_pools, national_pools, national_no_edu_pools,
+                              income_col="emp_income_band"):
+    """demand: DataFrame [_row_id, census_tract_ID, age_band, sex, edu_level_j2, activity_class].
+    Returns ([_row_id, ssyk1, income_band, income_band_tier, ssyk1_tier], tier_counts). One draw of a
+    J2 (ssyk1, emp_income_band) row per agent, weighted by count, from the first non-empty rung:
+    DeSO -> kommun -> national -> national without edu, all within the agent's activity class.
+    ssyk1_tier == income_band_tier on every row (one joint draw). Raises with the offending keys if
+    even the last rung is empty -- never invents a value."""
+    keys = ["census_tract_ID", "age_band", "sex", "edu_level_j2", "activity_class"]
+    demand_sorted = demand.sort(keys + ["_row_id"])
+    groups = demand_sorted.partition_by(keys, maintain_order=True, as_dict=True)
+
+    row_ids_out, ssyk_out, inc_out, tier_out = [], [], [], []
+    tier_counts = {JOINT_TIER_DESO: 0, JOINT_TIER_KOMMUN: 0, JOINT_TIER_NATIONAL: 0,
+                   JOINT_TIER_NATIONAL_NO_EDU: 0}
+    for key in sorted(groups.keys()):
+        tract, age_band, sex, edu, act = key
+        g = groups[key]
+        n = g.height
+        rungs = (
+            (JOINT_TIER_DESO, deso_pools, (tract, age_band, sex, edu, act)),
+            (JOINT_TIER_KOMMUN, kommun_pools, (tract[:4], age_band, sex, edu, act)),
+            (JOINT_TIER_NATIONAL, national_pools, (age_band, sex, edu, act)),
+            (JOINT_TIER_NATIONAL_NO_EDU, national_no_edu_pools, (age_band, sex, act)),
+        )
+        pool, tier = None, None
+        for rung_tier, pools, k in rungs:
+            p = pools.get(k)
+            if p is not None and p.height:
+                pool, tier = p, rung_tier
+                break
+        if pool is None:
+            raise AssertionError(
+                f"PMD-027: joint (ssyk1, income_band) draw has no J2 rows on any rung for "
+                f"(deso={tract!r}, age_band={age_band!r}, sex={sex!r}, edu_level={edu!r}, "
+                f"activity_class={act!r}) -- {n} agent(s) affected."
+            )
+        idx = sample_weighted(rng, np.arange(pool.height), pool["count"].to_numpy(), n)
+        row_ids_out.append(g["_row_id"].to_numpy())
+        ssyk_out.append(pool["ssyk1"].to_numpy()[idx])
+        inc_out.append(pool[income_col].to_numpy()[idx])
+        tier_out.append(np.full(n, tier))
+        tier_counts[tier] += n
+
+    tiers = np.concatenate(tier_out)
+    result = pl.DataFrame({
+        "_row_id": np.concatenate(row_ids_out),
+        "ssyk1": np.concatenate(ssyk_out),
+        "income_band": np.concatenate(inc_out),
+        "income_band_tier": tiers,
+        "ssyk1_tier": tiers,
+    })
+    return result, tier_counts
+
+
+# ── PMD-028 (v0.2.3, opt-in via --joint-occ-income-activity): 3-class activity, total income ──
+
+def derive_activity3_class(df):
+    """df: any DataFrame carrying activity and age. Adds activity_class = activity itself
+    ('employed'/'student'/'unemployed', PMD-028 §2a). Raises on a null or any other activity value,
+    and on an employed agent under 15 (J2 has no such rows)."""
+    bad = df.filter(~pl.col("activity").is_in(list(ACTIVITY_CLASSES_3)) | pl.col("activity").is_null())
+    if bad.height:
+        raise AssertionError(
+            f"PMD-028: {bad.height} agent(s) carry activity outside {list(ACTIVITY_CLASSES_3)}: "
+            f"{sorted(set(str(v) for v in bad['activity'].to_list()))}")
+    n_emp_child = df.filter((pl.col("activity") == "employed") & (pl.col("age") < 15)).height
+    if n_emp_child:
+        raise AssertionError(f"PMD-028: {n_emp_child} employed agent(s) aged under 15.")
+    return df.with_columns(pl.col("activity").alias("activity_class"))
+
+
+def check_j2_v023_columns(j2_df):
+    """PMD-028 §2b: raise a clear error unless J2 has v0.2.3's 'activity' and total-income
+    'income_band' columns (a pre-v0.2.3 J2 carries 'emp_income_band' and no 'activity')."""
+    cols = set(j2_df.columns)
+    if "income_band" not in cols or "activity" not in cols:
+        legacy = "emp_income_band" in cols
+        raise AssertionError(
+            "PMD-028: --joint-occ-income-activity needs the v0.2.3 J2 (columns 'activity' and "
+            "'income_band' = total-income deciles); this file has "
+            + ("'emp_income_band' (employment income), i.e. a pre-v0.2.3 J2" if legacy else
+               f"columns {sorted(cols)}")
+            + ". Use --joint-occ-income for a v0.2.2 J2.")
+
+
+def j2_v023_with_activity_class(j2_df):
+    """v0.2.3 J2 [geo_level, geo_id, age_band, sex, edu_level, activity, ssyk1, income_band, count]
+    -> same frame plus activity_class (= J2's own activity). Raises with a clear message on a
+    pre-v0.2.3 J2 (emp_income_band and/or no activity column), on activity/ssyk1/income_band values
+    outside the v0.2.3 coding, and if ssyk1 != 'none' does not hold exactly on employed rows."""
+    check_j2_v023_columns(j2_df)
+    bad_act = j2_df.filter(~pl.col("activity").is_in(list(ACTIVITY_CLASSES_3)))
+    if bad_act.height:
+        raise AssertionError(f"PMD-028: J2 activity value(s) {sorted(bad_act['activity'].unique().to_list())} "
+                             f"outside {list(ACTIVITY_CLASSES_3)}.")
+    bad_ssyk = j2_df.filter(~pl.col("ssyk1").is_in(list(EMPLOYED_SSYK1) + [SSYK1_NONE]))
+    if bad_ssyk.height:
+        raise AssertionError(f"PMD-028: J2 ssyk1 value(s) {sorted(bad_ssyk['ssyk1'].unique().to_list())} "
+                             f"outside {list(EMPLOYED_SSYK1) + [SSYK1_NONE]}.")
+    valid_inc = [f"d{i:02d}" for i in range(1, 11)] + [INCOME_NONE]
+    bad_inc = j2_df.filter(~pl.col("income_band").is_in(valid_inc))
+    if bad_inc.height:
+        raise AssertionError(f"PMD-028: J2 income_band value(s) {sorted(bad_inc['income_band'].unique().to_list())} "
+                             f"outside d01..d10/none.")
+    emp = pl.col("activity") == "employed"
+    n_incons = j2_df.filter((emp & (pl.col("ssyk1") == SSYK1_NONE))
+                            | (~emp & (pl.col("ssyk1") != SSYK1_NONE))).height
+    if n_incons:
+        raise AssertionError(f"PMD-028: {n_incons} J2 row(s) violate ssyk1 != 'none' <=> activity == 'employed'.")
+    return j2_df.with_columns(pl.col("activity").alias("activity_class"))
+
+
+def verify_no_none_income_adults(final):
+    """PMD-028 §2b: no agent aged 15+ may carry income_band == 'none' (total income covers 15+)."""
+    n = final.filter((pl.col("age") >= 15) & (pl.col("income_band") == INCOME_NONE)).height
+    if n:
+        raise AssertionError(f"PMD-028 check FAILED: {n} agent(s) aged 15+ have income_band == 'none'.")
+    log.info("PMD-028 check OK: 0 agents aged 15+ have income_band == 'none'.")
+
+
+def build_occ_within_ssyk1_pools(occupation_df):
+    """occupation_df: [geo_level, geo_id, occupation_code, count]. Keeps only real 3-digit codes
+    (drops 'none', 'unknown' and any legacy '0'), tags each with its first digit, and returns
+    (deso_pools, kommun_pools, national_pools): deso/kommun keyed (geo_id, digit), national keyed
+    (digit,) summed over kommun rows; values sorted [occupation_code, count]."""
+    df = (
+        occupation_df
+        .filter(pl.col("occupation_code").str.slice(0, 1).is_in(list(SSYK1_DIGITS))
+                & ~pl.col("occupation_code").is_in([SSYK1_NONE, SSYK1_UNKNOWN, PLACEHOLDER_CODE]))
+        .with_columns(pl.col("occupation_code").str.slice(0, 1).alias("ssyk1"))
+    )
+
+    def _part(frame, by):
+        frame = frame.sort(by + ["occupation_code"])
+        return frame.select(by + ["occupation_code", "count"]).partition_by(by, maintain_order=True, as_dict=True)
+
+    kommun_df = df.filter(pl.col("geo_level") == "kommun")
+    deso_pools = _part(df.filter(pl.col("geo_level") == "deso"), ["geo_id", "ssyk1"])
+    kommun_pools = _part(kommun_df, ["geo_id", "ssyk1"])
+    national_pools = _part(kommun_df.group_by("ssyk1", "occupation_code").agg(pl.col("count").sum()), ["ssyk1"])
+    return deso_pools, kommun_pools, national_pools
+
+
+def assign_occupation_within_ssyk1(rng, demand, deso_pools, kommun_pools, national_pools):
+    """demand: DataFrame [_row_id, census_tract_ID, ssyk1] -- employed rows only (ssyk1 in
+    '1'..'9'/'unknown'; anything else raises). Returns ([_row_id, occupation_code, occupation_tier],
+    tier_counts). ssyk1 == 'unknown' -> occupation_code 'unknown', tier 'ssyk1_unknown', no RNG
+    draw. ssyk1 digit d -> a 3-digit code starting with d from occupation.parquet, ladder
+    DeSO -> kommun -> national (all restricted to digit d); raises if even national is empty."""
+    bad = demand.filter(~pl.col("ssyk1").is_in(list(EMPLOYED_SSYK1)))
+    if bad.height:
+        raise AssertionError(
+            f"PMD-027: occupation_code demand carries ssyk1 {sorted(bad['ssyk1'].unique().to_list())} "
+            f"-- only employed ssyk1 values {list(EMPLOYED_SSYK1)} may reach this step."
+        )
+    demand_sorted = demand.sort(["census_tract_ID", "ssyk1", "_row_id"])
+    groups = demand_sorted.partition_by(["census_tract_ID", "ssyk1"], maintain_order=True, as_dict=True)
+
+    row_ids_out, val_out, tier_out = [], [], []
+    tier_counts = {OCC_SSYK1_TIER_DESO: 0, OCC_SSYK1_TIER_KOMMUN: 0, OCC_SSYK1_TIER_NATIONAL: 0,
+                   OCC_SSYK1_TIER_UNKNOWN: 0}
+    for key in sorted(groups.keys()):
+        tract, ssyk1 = key
+        g = groups[key]
+        n = g.height
+        if ssyk1 == SSYK1_UNKNOWN:
+            vals, tier = np.full(n, SSYK1_UNKNOWN, dtype=object), OCC_SSYK1_TIER_UNKNOWN
+        else:
+            pool, tier = None, None
+            for rung_tier, pools, k in ((OCC_SSYK1_TIER_DESO, deso_pools, (tract, ssyk1)),
+                                        (OCC_SSYK1_TIER_KOMMUN, kommun_pools, (tract[:4], ssyk1)),
+                                        (OCC_SSYK1_TIER_NATIONAL, national_pools, (ssyk1,))):
+                p = pools.get(k)
+                if p is not None and p.height:
+                    pool, tier = p, rung_tier
+                    break
+            if pool is None:
+                raise AssertionError(
+                    f"PMD-027: no occupation.parquet code starting with {ssyk1!r} on any rung "
+                    f"(deso={tract!r}) -- {n} agent(s) affected."
+                )
+            vals = sample_weighted(rng, pool["occupation_code"].to_numpy(), pool["count"].to_numpy(), n)
+        row_ids_out.append(g["_row_id"].to_numpy())
+        val_out.append(vals)
+        tier_out.append(np.full(n, tier))
+        tier_counts[tier] += n
+
+    if not row_ids_out:
+        return pl.DataFrame(schema={"_row_id": pl.Int64, "occupation_code": pl.String,
+                                    "occupation_tier": pl.String}), tier_counts
+    result = pl.DataFrame({
+        "_row_id": np.concatenate(row_ids_out),
+        "occupation_code": np.concatenate(val_out).astype(str),
+        "occupation_tier": np.concatenate(tier_out),
+    })
+    return result, tier_counts
+
+
+def verify_joint_coding(final):
+    """PMD-027 §3.2: occupation_code non-null exactly on activity == 'employed'; ssyk1 == 'none'
+    exactly on not-employed rows; ssyk1 in '1'..'9'/'unknown' on employed rows; no '0' in ssyk1 or
+    occupation_code; occupation_code starts with ssyk1 (or both 'unknown')."""
+    emp = pl.col("activity") == "employed"
+    checks = {
+        "occupation_code null on an employed row": final.filter(emp & pl.col("occupation_code").is_null()).height,
+        "occupation_code non-null on a non-employed row": final.filter(~emp & pl.col("occupation_code").is_not_null()).height,
+        "ssyk1 != 'none' on a non-employed row": final.filter(~emp & (pl.col("ssyk1") != SSYK1_NONE)).height,
+        "ssyk1 not in 1-9/unknown on an employed row": final.filter(emp & ~pl.col("ssyk1").is_in(list(EMPLOYED_SSYK1))).height,
+        "ssyk1 null": final["ssyk1"].null_count(),
+        "'0' in ssyk1": final.filter(pl.col("ssyk1") == PLACEHOLDER_CODE).height,
+        "'0' in occupation_code": final.filter(pl.col("occupation_code") == PLACEHOLDER_CODE).height,
+        "occupation_code inconsistent with ssyk1": final.filter(
+            emp & ~(((pl.col("ssyk1") == SSYK1_UNKNOWN) & (pl.col("occupation_code") == SSYK1_UNKNOWN))
+                    | ((pl.col("ssyk1") != SSYK1_UNKNOWN)
+                       & (pl.col("occupation_code").str.slice(0, 1) == pl.col("ssyk1"))
+                       & (pl.col("occupation_code").str.len_chars() == 3)))
+        ).height,
+    }
+    failed = {k: v for k, v in checks.items() if v}
+    if failed:
+        raise AssertionError(f"PMD-027 coding check FAILED: {failed}")
+    log.info("PMD-027 coding check OK: %s", {k: 0 for k in checks})
+
+
 # ── occupation_code/industry_code ladder (PMD-018 -- employed-only, '0' excluded) ─────────────
 
 def verify_employed_only_null_pattern(final, code_col, tier_col, n_employed_expected, n_non_employed_expected):
@@ -776,13 +1111,59 @@ def run(args):
         "_row_id", "census_tract_ID",
     ).with_columns(pl.col("census_tract_ID").str.slice(0, 4).alias("kommun_id"))
 
-    occ_pool_df = occupation_df.filter(pl.col("occupation_code") != PLACEHOLDER_CODE)
-    occ_deso, occ_kommun, occ_national = build_geo_pools(occ_pool_df, "occupation_code")
-    occ_draws, occ_tier_counts = assign_geo_marginal(
-        rng, employed_demand, occ_deso, occ_kommun, occ_national,
-        "occupation_code", "occupation_code", "occupation_tier", tier_prefix="occ",
-    )
-    log.info("occupation_code tier counts (employed rows only): %s", occ_tier_counts)
+    use_joint3 = bool(getattr(args, "joint_occ_income_activity", False))
+    use_joint = bool(getattr(args, "joint_occ_income", False)) or use_joint3
+    joint_tier_counts = None
+    if not use_joint:
+        occ_pool_df = occupation_df.filter(pl.col("occupation_code") != PLACEHOLDER_CODE)
+        occ_deso, occ_kommun, occ_national = build_geo_pools(occ_pool_df, "occupation_code")
+        occ_draws, occ_tier_counts = assign_geo_marginal(
+            rng, employed_demand, occ_deso, occ_kommun, occ_national,
+            "occupation_code", "occupation_code", "occupation_tier", tier_prefix="occ",
+        )
+        log.info("occupation_code tier counts (employed rows only): %s", occ_tier_counts)
+    else:
+        # ── PMD-027: joint (ssyk1, income_band) draw from J2 given (DeSO, age_band, sex,
+        # edu_level_j2, activity class), then occupation_code within the drawn ssyk1. Replaces the
+        # area-only occupation draw above and the PMD-020 J2 income draw below. ──
+        j2_df = pl.read_parquet(args.age_sex_edu_occ_income_parquet)
+        log.info("PMD-027: loaded age_sex_edu_occ_income.parquet (%d rows).", j2_df.height)
+        j2_edges = parse_age_band_edges(sorted(j2_df["age_band"].unique().to_list()))
+        joint_demand = (
+            pop.select("_row_id", "census_tract_ID", "sex", "age", "activity",
+                       age_band_of_age_expr(j2_edges).alias("age_band"))
+            .join(edu_draws.select("_row_id", "education_level"), on="_row_id", how="left")
+        )
+        if use_joint3:
+            # PMD-028: 3-class activity, J2's total-income income_band column.
+            check_j2_v023_columns(j2_df)
+            joint_demand = derive_activity3_class(derive_edu_level_j2(joint_demand))
+            j_income_col, j_classify = "income_band", j2_v023_with_activity_class
+        else:
+            joint_demand = derive_activity_class(derive_edu_level_j2(joint_demand))
+            j_income_col, j_classify = "emp_income_band", j2_with_activity_class
+        if joint_demand.filter(pl.col("age_band").is_null()).height:
+            raise AssertionError("PMD-027: some row(s) got a null age_band from J2's own edges.")
+        j_deso, j_kommun, j_national, j_national_no_edu = build_joint_pools(
+            j2_df, income_col=j_income_col, classify=j_classify)
+        income_draws, joint_tier_counts = assign_joint_ssyk1_income(
+            rng, joint_demand.select("_row_id", "census_tract_ID", "age_band", "sex", "edu_level_j2",
+                                     "activity_class"),
+            j_deso, j_kommun, j_national, j_national_no_edu, income_col=j_income_col,
+        )
+        income_tier_counts = joint_tier_counts
+        log.info("PMD-027 joint (ssyk1, income_band) tier counts: %s", joint_tier_counts)
+        if income_draws.height != pop.height:
+            raise AssertionError(f"PMD-027: joint draw count ({income_draws.height}) != population "
+                                 f"({pop.height}).")
+
+        occ_demand = employed_demand.select("_row_id", "census_tract_ID").join(
+            income_draws.select("_row_id", "ssyk1"), on="_row_id", how="left")
+        o_deso, o_kommun, o_national = build_occ_within_ssyk1_pools(occupation_df)
+        occ_draws, occ_tier_counts = assign_occupation_within_ssyk1(
+            rng, occ_demand, o_deso, o_kommun, o_national)
+        log.info("PMD-027 occupation_code-within-ssyk1 tier counts (employed rows only): %s",
+                 occ_tier_counts)
 
     ind_pool_df = industry_df.filter(pl.col("industry_code") != PLACEHOLDER_CODE)
     ind_deso, ind_kommun, ind_national = build_geo_pools(ind_pool_df, "industry_code")
@@ -801,7 +1182,7 @@ def run(args):
     # ── income_band (PMD-020): richer J2 ladder, replacing the geo-only draw above -- only when
     # --age-sex-edu-occ-income-parquet was provided. Ordering constraint (brief §1): depends on
     # education_level (edu_draws) and occupation_code (occ_draws) already being computed above. ──
-    if use_j2_income:
+    if use_j2_income and not use_joint:
         j2_df = pl.read_parquet(args.age_sex_edu_occ_income_parquet)
         log.info("PMD-020: loaded age_sex_edu_occ_income.parquet (%d rows).", j2_df.height)
 
@@ -865,6 +1246,10 @@ def run(args):
     verify_employed_only_null_pattern(final, "industry_code", "industry_tier", n_employed, n_non_employed)
     verify_placeholder_excluded(final, "occupation_code")
     verify_placeholder_excluded(final, "industry_code")
+    if use_joint:
+        verify_joint_coding(final)
+    if use_joint3:
+        verify_no_none_income_adults(final)
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     final.write_parquet(args.output)
@@ -881,7 +1266,10 @@ def run(args):
         ind_tier_counts=ind_tier_counts,
         total_rows=final.height,
         income_tier_counts=income_tier_counts,
-        income_ladder=("PMD-020 J2 (5-key)" if use_j2_income else "PMD-016 geo-only"),
+        income_ladder=("PMD-028 joint (ssyk1, total-income income_band) | (geo, age_band, sex, edu, "
+                       "3-class activity)" if use_joint3 else
+                       "PMD-027 joint (ssyk1, income_band) | (geo, age_band, sex, edu, activity class)"
+                       if use_joint else "PMD-020 J2 (5-key)" if use_j2_income else "PMD-016 geo-only"),
         employment_tier_counts=employment_tier_counts,
         edu_feasibility=edu_feasibility,
         zero_code_check=zero_code_check,
@@ -893,7 +1281,7 @@ def run(args):
 
 
 def print_run_summary(summary):
-    print("\n=== PMD-016 / PMD-017 §A / PMD-018 / PMD-020 run summary ===")
+    print("\n=== PMD-016 / PMD-017 §A / PMD-018 / PMD-020 / PMD-027 / PMD-028 run summary ===")
     print(f"seed: {summary['seed']}")
     print(f"total rows: {summary['total_rows']:,}")
     print(f"income_band ladder: {summary['income_ladder']}")
@@ -952,6 +1340,19 @@ def parse_args(argv=None):
                          "with PMD-020's richer 5-key ladder instead of the PMD-016 geo-only one; "
                          "when omitted (default), income_band/income_band_tier are unchanged -- "
                          "v0.1.1-shaped runs have no such table to point at.")
+    p.add_argument("--joint-occ-income", action="store_true",
+                    help="PMD-027, v0.2.2, opt-in; requires --age-sex-edu-occ-income-parquet. Draws "
+                         "(ssyk1, income_band) jointly from J2 given (geo, age_band, sex, edu_level, "
+                         "activity class) -- employed agents only from ssyk1 1-9/'unknown' rows, "
+                         "not-employed only from 'none' rows -- then occupation_code (3-digit) within "
+                         "the drawn ssyk1 ('unknown' -> 'unknown', no draw). Adds ssyk1/ssyk1_tier. "
+                         "Replaces the area-only occupation draw and the PMD-020 income draw.")
+    p.add_argument("--joint-occ-income-activity", action="store_true",
+                    help="PMD-028, v0.2.3, opt-in; requires --age-sex-edu-occ-income-parquet (a v0.2.3 "
+                         "J2 with 'activity' and total-income 'income_band'); mutually exclusive with "
+                         "--joint-occ-income. Same joint (ssyk1, income_band) draw as PMD-027 but given "
+                         "the agent's 3-class activity (employed/student/unemployed) matched to J2's "
+                         "activity column; income_band is total income (d01..d10, 'none' only under 15).")
     p.add_argument("--professional-condition-parquet", type=Path, default=(
         REPO_ROOT / "data" / "dynamo-full-2020-v0.1.1" / "tables" / "professional_condition.parquet"
     ), help="Used only for the §1 premise re-verification / education_level feasibility diagnostic "
@@ -960,6 +1361,12 @@ def parse_args(argv=None):
     args = p.parse_args(argv)
     if args.seed is None:
         args.seed = int(time.time())
+    if args.joint_occ_income and args.age_sex_edu_occ_income_parquet is None:
+        p.error("--joint-occ-income requires --age-sex-edu-occ-income-parquet")
+    if args.joint_occ_income_activity and args.age_sex_edu_occ_income_parquet is None:
+        p.error("--joint-occ-income-activity requires --age-sex-edu-occ-income-parquet")
+    if args.joint_occ_income_activity and args.joint_occ_income:
+        p.error("--joint-occ-income-activity and --joint-occ-income are mutually exclusive")
     if args.professional_condition_parquet and not args.professional_condition_parquet.exists():
         args.professional_condition_parquet = None
     return args

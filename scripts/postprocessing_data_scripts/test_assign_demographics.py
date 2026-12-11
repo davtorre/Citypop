@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for assign_demographics.py (PMD-016, extended by PMD-017 §A, PMD-018, PMD-020).
+"""Unit tests for assign_demographics.py (PMD-016, extended by PMD-017 §A, PMD-018, PMD-020, PMD-027, PMD-028).
 Stdlib unittest only -- no pytest, no new deps.
 
 Run with:
@@ -23,6 +23,11 @@ from assign_demographics import (  # noqa: E402
     derive_ssyk1, derive_edu_level_j2, build_j2_pools, assign_income_band_j2,
     J2_TIER_DESO, J2_TIER_KOMMUN, J2_TIER_NATIONAL, J2_TIER_NATIONAL_NO_SSYK,
     run, parse_args, CHILD_AGE_BANDS,
+    derive_activity_class, j2_with_activity_class, build_joint_pools, assign_joint_ssyk1_income,
+    build_occ_within_ssyk1_pools, assign_occupation_within_ssyk1, verify_joint_coding,
+    JOINT_TIER_DESO, JOINT_TIER_KOMMUN, JOINT_TIER_NATIONAL, JOINT_TIER_NATIONAL_NO_EDU,
+    OCC_SSYK1_TIER_DESO, OCC_SSYK1_TIER_KOMMUN, OCC_SSYK1_TIER_NATIONAL, OCC_SSYK1_TIER_UNKNOWN,
+    derive_activity3_class, j2_v023_with_activity_class, verify_no_none_income_adults,
 )
 
 
@@ -643,6 +648,504 @@ class TestRunIntegration(unittest.TestCase):
         self.assertEqual(out.height, 4)
         self.assertFalse(any(c.endswith("_right") for c in out.columns))
         self.assertEqual(set(out["income_band_tier"].unique().to_list()), {J2_TIER_DESO})
+
+
+
+# ── PMD-027: joint (ssyk1, income_band) draw + occupation_code within ssyk1 ──────────────────────
+
+def _j2(rows):
+    """rows: (geo_level, geo_id, age_band, sex, edu_level, ssyk1, emp_income_band, count)."""
+    cols = ["geo_level", "geo_id", "age_band", "sex", "edu_level", "ssyk1", "emp_income_band", "count"]
+    return pl.DataFrame([dict(zip(cols, r)) for r in rows])
+
+
+def _joint_demand(rows):
+    """rows: (_row_id, census_tract_ID, age_band, sex, edu_level_j2, activity_class)."""
+    cols = ["_row_id", "census_tract_ID", "age_band", "sex", "edu_level_j2", "activity_class"]
+    return pl.DataFrame([dict(zip(cols, r)) for r in rows])
+
+
+class TestDeriveActivityClass(unittest.TestCase):
+    def test_employed_only_when_activity_employed_and_adult(self):
+        df = pl.DataFrame({"activity": ["employed", "student", "unemployed", "employed"],
+                           "age": [30, 20, 40, 14]})
+        got = derive_activity_class(df)["activity_class"].to_list()
+        self.assertEqual(got, ["employed", "not_employed", "not_employed", "not_employed"])
+
+
+class TestJ2WithActivityClass(unittest.TestCase):
+    def test_maps_digits_and_unknown_to_employed_none_to_not_employed(self):
+        df = _j2([("deso", "X", "30-34", "M", "3", s, "d01", 1) for s in ("1", "9", "unknown", "none")])
+        got = j2_with_activity_class(df)["activity_class"].to_list()
+        self.assertEqual(got, ["employed", "employed", "employed", "not_employed"])
+
+    def test_raises_on_legacy_zero_code(self):
+        df = _j2([("deso", "X", "30-34", "M", "3", "0", "none", 5)])
+        with self.assertRaises(AssertionError):
+            j2_with_activity_class(df)
+
+
+class TestBuildJointPools(unittest.TestCase):
+    def setUp(self):
+        self.j2 = _j2([
+            ("deso", "0114A0010", "30-34", "M", "3", "2", "d05", 10),
+            ("deso", "0114A0010", "30-34", "M", "3", "none", "none", 7),
+            ("kommun", "0114", "30-34", "M", "3", "2", "d05", 100),
+            ("kommun", "0114", "30-34", "M", "3", "unknown", "d02", 20),
+            ("kommun", "0180", "30-34", "M", "3", "2", "d06", 50),
+            ("kommun", "0180", "30-34", "M", "4", "2", "d06", 30),
+            ("kommun", "0180", "30-34", "M", "4", "none", "none", 9),
+            ("national", "SE", "30-34", "M", "3", "2", "d05", 999),  # ignored: national from kommun
+        ])
+
+    def test_pools_are_split_by_activity_class(self):
+        deso, _, _, _ = build_joint_pools(self.j2)
+        emp = deso[("0114A0010", "30-34", "M", "3", "employed")]
+        not_emp = deso[("0114A0010", "30-34", "M", "3", "not_employed")]
+        self.assertEqual(emp["ssyk1"].to_list(), ["2"])
+        self.assertEqual(not_emp["ssyk1"].to_list(), ["none"])
+
+    def test_national_and_no_edu_pools_aggregate_kommun_rows(self):
+        _, _, national, no_edu = build_joint_pools(self.j2)
+        nat = national[("30-34", "M", "3", "employed")]
+        self.assertEqual(dict(zip(zip(nat["ssyk1"].to_list(), nat["emp_income_band"].to_list()),
+                                  nat["count"].to_list())),
+                         {("2", "d05"): 100, ("2", "d06"): 50, ("unknown", "d02"): 20})
+        ne = no_edu[("30-34", "M", "employed")]
+        self.assertEqual(ne["count"].sum(), 200)
+        self.assertEqual(no_edu[("30-34", "M", "not_employed")]["count"].sum(), 9)
+
+
+class TestAssignJointSsyk1Income(unittest.TestCase):
+    def setUp(self):
+        self.j2 = _j2([
+            # DeSO A: employed and not-employed rows in the same (age, sex, edu) cell
+            ("deso", "0114A0010", "30-34", "M", "3", "2", "d05", 10),
+            ("deso", "0114A0010", "30-34", "M", "3", "none", "none", 1000),
+            ("kommun", "0114", "30-34", "M", "3", "2", "d05", 10),
+            ("kommun", "0114", "30-34", "M", "3", "none", "none", 1000),
+            # kommun 0114 has (40-44, F, 5, employed) only at kommun level
+            ("kommun", "0114", "40-44", "F", "5", "7", "d08", 5),
+            # national-only cell (kommun 0180) for (50-54, M, 1, employed)
+            ("kommun", "0180", "50-54", "M", "1", "unknown", "d03", 5),
+            # no-edu: (60-64, F, *, employed) exists only with edu '6'
+            ("kommun", "0180", "60-64", "F", "6", "9", "d01", 5),
+        ])
+        self.pools = build_joint_pools(self.j2)
+
+    def test_activity_class_restricts_ssyk1(self):
+        demand = _joint_demand([(i, "0114A0010", "30-34", "M", "3", "employed") for i in range(50)]
+                               + [(50 + i, "0114A0010", "30-34", "M", "3", "not_employed") for i in range(50)])
+        out, tiers = assign_joint_ssyk1_income(np.random.default_rng(3), demand, *self.pools)
+        emp = out.filter(pl.col("_row_id") < 50)
+        not_emp = out.filter(pl.col("_row_id") >= 50)
+        self.assertEqual(set(emp["ssyk1"].to_list()), {"2"})
+        self.assertEqual(set(emp["income_band"].to_list()), {"d05"})
+        self.assertEqual(set(not_emp["ssyk1"].to_list()), {"none"})
+        self.assertEqual(set(not_emp["income_band"].to_list()), {"none"})
+        self.assertEqual(tiers[JOINT_TIER_DESO], 100)
+
+    def test_ladder_order_and_tiers(self):
+        demand = _joint_demand([
+            (0, "0114A0010", "30-34", "M", "3", "employed"),   # deso
+            (1, "0114A0020", "40-44", "F", "5", "employed"),   # kommun 0114
+            (2, "0114A0010", "50-54", "M", "1", "employed"),   # national (only in 0180)
+            (3, "0114A0010", "60-64", "F", "2", "employed"),   # national without edu
+        ])
+        out, tiers = assign_joint_ssyk1_income(np.random.default_rng(1), demand, *self.pools)
+        got = {r["_row_id"]: (r["ssyk1"], r["income_band"], r["income_band_tier"])
+               for r in out.iter_rows(named=True)}
+        self.assertEqual(got[0], ("2", "d05", JOINT_TIER_DESO))
+        self.assertEqual(got[1], ("7", "d08", JOINT_TIER_KOMMUN))
+        self.assertEqual(got[2], ("unknown", "d03", JOINT_TIER_NATIONAL))
+        self.assertEqual(got[3], ("9", "d01", JOINT_TIER_NATIONAL_NO_EDU))
+        self.assertEqual(tiers, {JOINT_TIER_DESO: 1, JOINT_TIER_KOMMUN: 1, JOINT_TIER_NATIONAL: 1,
+                                 JOINT_TIER_NATIONAL_NO_EDU: 1})
+        self.assertTrue(out["ssyk1_tier"].equals(out["income_band_tier"].alias("ssyk1_tier")))
+
+    def test_ladder_never_crosses_activity_class(self):
+        # not_employed (60-64, F) has no J2 rows on any rung -- must raise, not borrow employed rows.
+        demand = _joint_demand([(0, "0114A0010", "60-64", "F", "6", "not_employed")])
+        with self.assertRaises(AssertionError) as cm:
+            assign_joint_ssyk1_income(np.random.default_rng(1), demand, *self.pools)
+        msg = str(cm.exception)
+        for part in ("0114A0010", "60-64", "not_employed"):
+            self.assertIn(part, msg)
+
+
+class TestBuildOccWithinSsyk1Pools(unittest.TestCase):
+    def test_excludes_none_unknown_zero_and_groups_by_digit(self):
+        occ = pl.DataFrame({
+            "geo_level": ["deso"] * 6 + ["kommun"] * 2,
+            "geo_id": ["0114A0010"] * 6 + ["0114", "0180"],
+            "occupation_code": ["none", "unknown", "0", "111", "112", "251", "111", "111"],
+            "count": [50, 5, 9, 3, 4, 6, 10, 20],
+        })
+        deso, kommun, national = build_occ_within_ssyk1_pools(occ)
+        self.assertEqual(sorted(deso.keys()), [("0114A0010", "1"), ("0114A0010", "2")])
+        self.assertEqual(deso[("0114A0010", "1")]["occupation_code"].to_list(), ["111", "112"])
+        self.assertEqual(national[("1",)]["count"].to_list(), [30])
+
+
+class TestAssignOccupationWithinSsyk1(unittest.TestCase):
+    def setUp(self):
+        occ = pl.DataFrame({
+            "geo_level": ["deso", "deso", "deso", "kommun", "kommun"],
+            "geo_id": ["0114A0010", "0114A0010", "0114A0010", "0114", "0180"],
+            "occupation_code": ["111", "251", "unknown", "713", "911"],
+            "count": [5, 5, 5, 5, 5],
+        })
+        self.pools = build_occ_within_ssyk1_pools(occ)
+
+    def test_code_starts_with_drawn_digit_and_ladder(self):
+        demand = pl.DataFrame({
+            "_row_id": list(range(40)) + [40, 41],
+            "census_tract_ID": ["0114A0010"] * 40 + ["0114A0010", "0114A0010"],
+            "ssyk1": ["1"] * 20 + ["2"] * 20 + ["7", "9"],
+        })
+        out, tiers = assign_occupation_within_ssyk1(np.random.default_rng(2), demand, *self.pools)
+        got = {r["_row_id"]: (r["occupation_code"], r["occupation_tier"]) for r in out.iter_rows(named=True)}
+        self.assertTrue(all(got[i] == ("111", OCC_SSYK1_TIER_DESO) for i in range(20)))
+        self.assertTrue(all(got[i] == ("251", OCC_SSYK1_TIER_DESO) for i in range(20, 40)))
+        self.assertEqual(got[40], ("713", OCC_SSYK1_TIER_KOMMUN))
+        self.assertEqual(got[41], ("911", OCC_SSYK1_TIER_NATIONAL))
+        self.assertEqual(tiers[OCC_SSYK1_TIER_UNKNOWN], 0)
+
+    def test_unknown_gets_unknown_without_consuming_rng(self):
+        demand = pl.DataFrame({"_row_id": [0, 1], "census_tract_ID": ["0114A0010"] * 2,
+                               "ssyk1": ["unknown", "unknown"]})
+        rng = np.random.default_rng(5)
+        out, tiers = assign_occupation_within_ssyk1(rng, demand, *self.pools)
+        self.assertEqual(out["occupation_code"].to_list(), ["unknown", "unknown"])
+        self.assertEqual(set(out["occupation_tier"].to_list()), {OCC_SSYK1_TIER_UNKNOWN})
+        self.assertEqual(tiers[OCC_SSYK1_TIER_UNKNOWN], 2)
+        self.assertEqual(rng.random(), np.random.default_rng(5).random())
+
+    def test_raises_on_not_employed_or_zero_ssyk1(self):
+        for bad in ("none", "0"):
+            demand = pl.DataFrame({"_row_id": [0], "census_tract_ID": ["0114A0010"], "ssyk1": [bad]})
+            with self.assertRaises(AssertionError):
+                assign_occupation_within_ssyk1(np.random.default_rng(1), demand, *self.pools)
+
+    def test_raises_when_digit_has_no_codes_anywhere(self):
+        demand = pl.DataFrame({"_row_id": [0], "census_tract_ID": ["0114A0010"], "ssyk1": ["3"]})
+        with self.assertRaises(AssertionError):
+            assign_occupation_within_ssyk1(np.random.default_rng(1), demand, *self.pools)
+
+
+class TestVerifyJointCoding(unittest.TestCase):
+    def _df(self, **over):
+        d = {"activity": ["employed", "employed", "student"], "ssyk1": ["2", "unknown", "none"],
+             "occupation_code": ["251", "unknown", None]}
+        d.update(over)
+        return pl.DataFrame(d)
+
+    def test_passes_on_consistent_coding(self):
+        verify_joint_coding(self._df())
+
+    def test_raises_on_each_violation(self):
+        for over in ({"ssyk1": ["0", "unknown", "none"], "occupation_code": ["0", "unknown", None]},
+                     {"ssyk1": ["2", "unknown", "3"]},
+                     {"occupation_code": ["251", "unknown", "111"]},
+                     {"occupation_code": ["351", "unknown", None]},
+                     {"ssyk1": ["none", "unknown", "none"]}):
+            with self.assertRaises(AssertionError, msg=str(over)):
+                verify_joint_coding(self._df(**over))
+
+
+class TestRunIntegrationJoint(unittest.TestCase):
+    """PMD-027 end to end: v0.2.2-coded J2 (no '0', none/unknown) and occupation tables. Reuses
+    TestRunIntegration's fixture files (without re-running its tests)."""
+
+    def tearDown(self):
+        TestRunIntegration.tearDown(self)
+
+    def setUp(self):
+        TestRunIntegration.setUp(self)
+        self.j2_v022_path = Path(self.tmpdir) / "j2_v022.parquet"
+        self.occ_v022_path = Path(self.tmpdir) / "occupation_v022.parquet"
+        # each adult cell carries both classes, so the activity-class restriction decides the draw.
+        _j2([
+            ("deso", "0114A0010", "0-4", "F", "NA", "none", "none", 100),
+            ("deso", "0114A0010", "35-39", "M", "3", "2", "d05", 10),
+            ("deso", "0114A0010", "35-39", "M", "3", "none", "none", 50),
+            ("deso", "0114A0010", "40-44", "M", "4", "unknown", "d07", 10),
+            ("deso", "0114A0010", "40-44", "M", "4", "none", "d01", 50),
+            ("deso", "0114A0010", "45-49", "F", "2", "none", "d03", 10),
+            ("deso", "0114A0010", "45-49", "F", "2", "5", "d09", 50),
+        ]).write_parquet(self.j2_v022_path)
+        pl.DataFrame({
+            "geo_level": ["deso"] * 4, "geo_id": ["0114A0010"] * 4,
+            "occupation_code": ["none", "unknown", "111", "222"], "count": [10, 5, 5, 10],
+        }).write_parquet(self.occ_v022_path)
+
+    def _joint_args(self, j2_path=None):
+        argv = [
+            "--seed", "1",
+            "--population-input", str(self.pop_path),
+            "--income-band-parquet", str(self.income_path),
+            "--employment-status-parquet", str(self.employment_path),
+            "--education-parquet", str(self.education_path),
+            "--age-sex-education-parquet", str(self.ase_path),
+            "--occupation-parquet", str(self.occ_v022_path),
+            "--industry-parquet", str(self.industry_path),
+            "--working-status-parquet", str(self.working_status_path),
+            "--professional-condition-parquet", str(Path(self.tmpdir) / "does_not_exist.parquet"),
+            "--output", str(self.out_path),
+            "--age-sex-edu-occ-income-parquet", str(j2_path or self.j2_v022_path),
+            "--joint-occ-income",
+        ]
+        return parse_args(argv)
+
+    def test_run_joint_flag_end_to_end(self):
+        run(self._joint_args())
+        out = pl.read_parquet(self.out_path)
+        self.assertEqual(out.height, 4)
+        got = {r["age"]: (r["ssyk1"], r["income_band"], r["occupation_code"], r["income_band_tier"],
+                          r["ssyk1_tier"], r["occupation_tier"]) for r in out.iter_rows(named=True)}
+        self.assertEqual(got[3], ("none", "none", None, JOINT_TIER_DESO, JOINT_TIER_DESO, None))
+        self.assertEqual(got[35], ("2", "d05", "222", JOINT_TIER_DESO, JOINT_TIER_DESO, OCC_SSYK1_TIER_DESO))
+        self.assertEqual(got[40], ("unknown", "d07", "unknown", JOINT_TIER_DESO, JOINT_TIER_DESO,
+                                   OCC_SSYK1_TIER_UNKNOWN))
+        self.assertEqual(got[45], ("none", "d03", None, JOINT_TIER_DESO, JOINT_TIER_DESO, None))
+        self.assertEqual(out.filter((pl.col("ssyk1") == "0") | (pl.col("occupation_code") == "0")).height, 0)
+        # industry_code logic unchanged: employed-only.
+        self.assertEqual(out.filter(pl.col("activity") == "employed")["industry_code"].null_count(), 0)
+        self.assertEqual(out.filter(pl.col("activity") != "employed")["industry_code"].null_count(), 2)
+
+    def test_rerun_joint_against_own_output(self):
+        run(self._joint_args())
+        first = pl.read_parquet(self.out_path)
+        self.pop_path = self.out_path
+        run(self._joint_args())
+        second = pl.read_parquet(self.out_path)
+        self.assertFalse(any(c.endswith("_right") for c in second.columns))
+        self.assertTrue(first.equals(second))
+
+    def test_joint_flag_rejects_legacy_j2_with_zero_code(self):
+        with self.assertRaises(AssertionError):
+            run(self._joint_args(j2_path=self.j2_path))
+
+    def test_joint_flag_requires_j2_path(self):
+        with self.assertRaises(SystemExit):
+            parse_args(["--joint-occ-income"])
+
+
+# ── PMD-028: 3-class activity conditioning + total-income income_band (v0.2.3 J2) ───────────────
+
+def _j2_v023(rows):
+    """rows: (geo_level, geo_id, age_band, sex, edu_level, activity, ssyk1, income_band, count)."""
+    cols = ["geo_level", "geo_id", "age_band", "sex", "edu_level", "activity", "ssyk1", "income_band", "count"]
+    return pl.DataFrame([dict(zip(cols, r)) for r in rows])
+
+
+def _v023_pools(j2):
+    return build_joint_pools(j2, income_col="income_band", classify=j2_v023_with_activity_class)
+
+
+class TestDeriveActivity3Class(unittest.TestCase):
+    def test_activity_class_is_activity_itself(self):
+        df = pl.DataFrame({"activity": ["employed", "student", "unemployed", "student"], "age": [30, 20, 40, 7]})
+        self.assertEqual(derive_activity3_class(df)["activity_class"].to_list(),
+                         ["employed", "student", "unemployed", "student"])
+
+    def test_raises_on_unknown_or_null_activity_and_employed_child(self):
+        for act, age in (("retired", 70), (None, 30), ("employed", 12)):
+            df = pl.DataFrame({"activity": [act], "age": [age]}, schema={"activity": pl.String, "age": pl.Int64})
+            with self.assertRaises(AssertionError, msg=f"{act}/{age}"):
+                derive_activity3_class(df)
+
+
+class TestJ2V023WithActivityClass(unittest.TestCase):
+    def test_maps_activity_column(self):
+        df = _j2_v023([("deso", "X", "30-34", "M", "3", "employed", "2", "d05", 1),
+                       ("deso", "X", "30-34", "M", "3", "student", "none", "d01", 1),
+                       ("deso", "X", "30-34", "M", "3", "unemployed", "none", "d02", 1)])
+        self.assertEqual(j2_v023_with_activity_class(df)["activity_class"].to_list(),
+                         ["employed", "student", "unemployed"])
+
+    def test_rejects_legacy_j2_with_emp_income_band(self):
+        legacy = _j2([("deso", "X", "30-34", "M", "3", "2", "d05", 1)])
+        with self.assertRaises(AssertionError) as cm:
+            j2_v023_with_activity_class(legacy)
+        self.assertIn("emp_income_band", str(cm.exception))
+        self.assertIn("pre-v0.2.3", str(cm.exception))
+
+    def test_rejects_inconsistent_ssyk1_activity(self):
+        for row in (("deso", "X", "30-34", "M", "3", "student", "2", "d05", 1),
+                    ("deso", "X", "30-34", "M", "3", "employed", "none", "d05", 1),
+                    ("deso", "X", "30-34", "M", "3", "employed", "0", "d05", 1),
+                    ("deso", "X", "30-34", "M", "3", "retired", "none", "d05", 1)):
+            with self.assertRaises(AssertionError, msg=str(row)):
+                j2_v023_with_activity_class(_j2_v023([row]))
+
+
+class TestBuildJointPoolsV023(unittest.TestCase):
+    def test_pools_split_by_three_activity_classes_and_read_income_band(self):
+        j2 = _j2_v023([
+            ("deso", "0114A0010", "20-24", "F", "3", "employed", "5", "d04", 10),
+            ("deso", "0114A0010", "20-24", "F", "3", "student", "none", "d01", 20),
+            ("deso", "0114A0010", "20-24", "F", "3", "unemployed", "none", "d02", 30),
+            ("kommun", "0114", "20-24", "F", "3", "student", "none", "d01", 40),
+        ])
+        deso, _, national, no_edu = _v023_pools(j2)
+        self.assertEqual(sorted(k[-1] for k in deso), ["employed", "student", "unemployed"])
+        cols = deso[("0114A0010", "20-24", "F", "3", "student")].columns
+        self.assertIn("income_band", cols)
+        self.assertNotIn("emp_income_band", cols)
+        self.assertEqual(national[("20-24", "F", "3", "student")]["count"].to_list(), [40])
+        self.assertEqual(sorted(no_edu.keys()), [("20-24", "F", "student")])
+
+
+class TestAssignJointThreeClass(unittest.TestCase):
+    def setUp(self):
+        # one (DeSO, age, sex, edu) cell holding all three activities, each with a distinct income,
+        # plus kommun/national rows for the student class only.
+        self.j2 = _j2_v023([
+            ("deso", "0114A0010", "20-24", "M", "3", "employed", "4", "d06", 10),
+            ("deso", "0114A0010", "20-24", "M", "3", "employed", "unknown", "d07", 10),
+            ("deso", "0114A0010", "20-24", "M", "3", "student", "none", "d01", 1000),
+            ("deso", "0114A0010", "20-24", "M", "3", "unemployed", "none", "d02", 1000),
+            ("kommun", "0114", "20-24", "M", "3", "employed", "4", "d06", 10),
+            ("kommun", "0114", "20-24", "M", "3", "student", "none", "d01", 1000),
+            ("kommun", "0114", "60-64", "F", "4", "student", "none", "d03", 5),
+            ("kommun", "0180", "70-74", "M", "1", "unemployed", "none", "d09", 5),
+        ])
+        self.pools = _v023_pools(self.j2)
+
+    def test_student_never_gets_employed_row_and_vice_versa(self):
+        demand = _joint_demand([(i, "0114A0010", "20-24", "M", "3", "student") for i in range(100)]
+                               + [(100 + i, "0114A0010", "20-24", "M", "3", "employed") for i in range(100)]
+                               + [(200 + i, "0114A0010", "20-24", "M", "3", "unemployed") for i in range(100)])
+        out, tiers = assign_joint_ssyk1_income(np.random.default_rng(7), demand, *self.pools,
+                                               income_col="income_band")
+        stu = out.filter(pl.col("_row_id") < 100)
+        emp = out.filter((pl.col("_row_id") >= 100) & (pl.col("_row_id") < 200))
+        une = out.filter(pl.col("_row_id") >= 200)
+        self.assertEqual(set(stu["ssyk1"].to_list()), {"none"})
+        self.assertEqual(set(stu["income_band"].to_list()), {"d01"})
+        self.assertEqual(set(une["income_band"].to_list()), {"d02"})
+        self.assertTrue(set(emp["ssyk1"].to_list()) <= {"4", "unknown"})
+        self.assertTrue(set(emp["income_band"].to_list()) <= {"d06", "d07"})
+        self.assertEqual(tiers[JOINT_TIER_DESO], 300)
+
+    def test_ladder_stays_within_activity(self):
+        demand = _joint_demand([
+            (0, "0114A0020", "20-24", "M", "3", "student"),      # kommun (DeSO A0020 absent)
+            (1, "0114A0010", "60-64", "F", "4", "student"),      # kommun
+            (2, "0114A0010", "70-74", "M", "1", "unemployed"),   # national (only kommun 0180)
+            (3, "0114A0010", "70-74", "M", "6", "unemployed"),   # national without edu
+        ])
+        out, tiers = assign_joint_ssyk1_income(np.random.default_rng(1), demand, *self.pools,
+                                               income_col="income_band")
+        got = {r["_row_id"]: (r["income_band"], r["income_band_tier"]) for r in out.iter_rows(named=True)}
+        self.assertEqual(got[0], ("d01", JOINT_TIER_KOMMUN))
+        self.assertEqual(got[1], ("d03", JOINT_TIER_KOMMUN))
+        self.assertEqual(got[2], ("d09", JOINT_TIER_NATIONAL))
+        self.assertEqual(got[3], ("d09", JOINT_TIER_NATIONAL_NO_EDU))
+        # an unemployed 60-64 F has only student rows anywhere -> must raise, not borrow them.
+        with self.assertRaises(AssertionError) as cm:
+            assign_joint_ssyk1_income(np.random.default_rng(1),
+                                      _joint_demand([(0, "0114A0010", "60-64", "F", "4", "unemployed")]),
+                                      *self.pools, income_col="income_band")
+        self.assertIn("unemployed", str(cm.exception))
+
+
+class TestVerifyNoNoneIncomeAdults(unittest.TestCase):
+    def test_passes_when_none_only_under_15(self):
+        verify_no_none_income_adults(pl.DataFrame({"age": [3, 14, 15, 80], "income_band": ["none", "none", "d01", "d10"]}))
+
+    def test_raises_on_adult_none(self):
+        with self.assertRaises(AssertionError):
+            verify_no_none_income_adults(pl.DataFrame({"age": [3, 15], "income_band": ["none", "none"]}))
+
+
+class TestRunIntegrationJointActivity(unittest.TestCase):
+    """PMD-028 end to end with a v0.2.3-coded J2 (activity + total-income income_band)."""
+
+    def tearDown(self):
+        TestRunIntegration.tearDown(self)
+
+    def setUp(self):
+        TestRunIntegration.setUp(self)
+        # population: 35/M employed, 3/F unemployed, 40/M employed, 45/F unemployed -> make 45/F a
+        # student so all three classes appear.
+        pop = pl.read_parquet(self.pop_path).with_columns(
+            pl.when(pl.col("age") == 45).then(pl.lit("student")).otherwise(pl.col("activity")).alias("activity"))
+        pop.write_parquet(self.pop_path)
+        self.j2_v023_path = Path(self.tmpdir) / "j2_v023.parquet"
+        self.occ_v023_path = Path(self.tmpdir) / "occupation_v023.parquet"
+        _j2_v023([
+            ("deso", "0114A0010", "0-4", "F", "NA", "unemployed", "none", "none", 100),
+            ("deso", "0114A0010", "35-39", "M", "3", "employed", "2", "d05", 10),
+            ("deso", "0114A0010", "35-39", "M", "3", "unemployed", "none", "d01", 50),
+            ("deso", "0114A0010", "40-44", "M", "4", "employed", "unknown", "d07", 10),
+            ("deso", "0114A0010", "40-44", "M", "4", "student", "none", "d02", 50),
+            ("deso", "0114A0010", "45-49", "F", "2", "student", "none", "d03", 10),
+            ("deso", "0114A0010", "45-49", "F", "2", "unemployed", "none", "d04", 50),
+            ("deso", "0114A0010", "45-49", "F", "2", "employed", "5", "d09", 50),
+        ]).write_parquet(self.j2_v023_path)
+        pl.DataFrame({
+            "geo_level": ["deso"] * 4, "geo_id": ["0114A0010"] * 4,
+            "occupation_code": ["none", "unknown", "111", "222"], "count": [10, 5, 5, 10],
+        }).write_parquet(self.occ_v023_path)
+
+    def _args(self, j2_path=None, extra=("--joint-occ-income-activity",)):
+        argv = [
+            "--seed", "1",
+            "--population-input", str(self.pop_path),
+            "--income-band-parquet", str(self.income_path),
+            "--employment-status-parquet", str(self.employment_path),
+            "--education-parquet", str(self.education_path),
+            "--age-sex-education-parquet", str(self.ase_path),
+            "--occupation-parquet", str(self.occ_v023_path),
+            "--industry-parquet", str(self.industry_path),
+            "--working-status-parquet", str(self.working_status_path),
+            "--professional-condition-parquet", str(Path(self.tmpdir) / "does_not_exist.parquet"),
+            "--output", str(self.out_path),
+            "--age-sex-edu-occ-income-parquet", str(j2_path or self.j2_v023_path),
+        ] + list(extra)
+        return parse_args(argv)
+
+    def test_end_to_end(self):
+        run(self._args())
+        out = pl.read_parquet(self.out_path)
+        got = {r["age"]: (r["ssyk1"], r["income_band"], r["occupation_code"], r["income_band_tier"])
+               for r in out.iter_rows(named=True)}
+        self.assertEqual(got[3], ("none", "none", None, JOINT_TIER_DESO))
+        self.assertEqual(got[35], ("2", "d05", "222", JOINT_TIER_DESO))
+        self.assertEqual(got[40], ("unknown", "d07", "unknown", JOINT_TIER_DESO))
+        self.assertEqual(got[45], ("none", "d03", None, JOINT_TIER_DESO))  # student row, not unemployed/employed
+        self.assertTrue(out["ssyk1_tier"].equals(out["income_band_tier"].alias("ssyk1_tier")))
+
+    def test_rerun_against_own_output_is_identical(self):
+        run(self._args())
+        first = pl.read_parquet(self.out_path)
+        self.pop_path = self.out_path
+        run(self._args())
+        self.assertTrue(first.equals(pl.read_parquet(self.out_path)))
+
+    def test_rejects_legacy_j2(self):
+        legacy = Path(self.tmpdir) / "legacy_v022.parquet"
+        _j2([("deso", "0114A0010", "35-39", "M", "3", "2", "d05", 10)]).write_parquet(legacy)
+        with self.assertRaises(AssertionError) as cm:
+            run(self._args(j2_path=legacy))
+        self.assertIn("pre-v0.2.3", str(cm.exception))
+
+    def test_adult_none_income_in_j2_is_caught(self):
+        bad = Path(self.tmpdir) / "bad.parquet"
+        pl.read_parquet(self.j2_v023_path).with_columns(
+            pl.when(pl.col("age_band") == "35-39").then(pl.lit("none")).otherwise(pl.col("income_band"))
+            .alias("income_band")).write_parquet(bad)
+        with self.assertRaises(AssertionError) as cm:
+            run(self._args(j2_path=bad))
+        self.assertIn("15+", str(cm.exception))
+
+    def test_flag_requires_j2_and_excludes_joint_occ_income(self):
+        with self.assertRaises(SystemExit):
+            parse_args(["--joint-occ-income-activity"])
+        with self.assertRaises(SystemExit):
+            self._args(extra=("--joint-occ-income-activity", "--joint-occ-income"))
 
 
 if __name__ == "__main__":
