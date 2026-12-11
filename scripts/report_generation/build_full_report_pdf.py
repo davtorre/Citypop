@@ -36,7 +36,9 @@ import render
 # DAG (plot_siesta()) is the sparse "nothing downstream" case and isn't wired
 # into any report deck by this brief (see PMD-021's Non-goals).
 # PMD-024: + dynamo_v021 (v0.2.1, PMD-023).
-DYNAMO_DAG_VERSION = {"dynamo_v011": "v0.1.1", "dynamo_v020": "v0.2.0", "dynamo_v021": "v0.2.1"}
+DYNAMO_DAG_VERSION = {"dynamo_v011": "v0.1.1", "dynamo_v020": "v0.2.0", "dynamo_v021": "v0.2.1",
+                      "dynamo_v022": "v0.2.2", "dynamo_v023": "v0.2.3",
+                      "dynamo_v024": "v0.2.4"}
 
 
 def relpath(path, md_dir):

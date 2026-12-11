@@ -29,6 +29,7 @@ from matplotlib.patches import Patch
 
 import data as data_mod
 import output_data as output_data_mod
+import population_data as data_pop
 from mpl_style import DPI, new_axes, save
 from palette import LIGHT, SEX_COLORS, category_colors, macroregion_colors, ramp_sample
 
@@ -331,18 +332,14 @@ def solved_rank_probability_grid_mpl(cfg, cfg_df, reconstruction, out_dir, base_
 def status_breakdown_bar_mpl(cfg, output, path):
     from output_charts import STATUS_COLORS, STATUS_ORDER
     label = cfg["short_label"]
-    statuses = [e["status"] for e in output["data"].values()]
-    total = len(statuses)
-    counts = {s: statuses.count(s) for s in STATUS_ORDER}
-    present = [s for s in STATUS_ORDER if counts[s] > 0]
+    sb = output_data_mod.status_breakdown_data(output, STATUS_ORDER)  # RPM-006 extraction
+    counts, present = sb["counts"], sb["present"]
     fig, ax = new_axes(_figsize(FULL_PX, 2.3))  # see solved_vs_declared_probability_mpl for why
     ax.bar(present, [counts[s] for s in present], color=[STATUS_COLORS[s] for s in present])
     ax.set_xlabel("status")
     ax.set_ylabel("number of tracts")
     ax.set_title(f"{label} -- output status breakdown")
-    dominant = max(present, key=lambda s: counts[s])
-    caption = (f"By status: " + ", ".join(f"{s} {counts[s]:,} ({100*counts[s]/total:.1f}%)" for s in present)
-               + f". Dominant: {dominant} at {100*counts[dominant]/total:.1f}% of {total:,} tracts.")
+    caption = sb["caption"]
     save(fig, path)
     return path, caption
 
@@ -432,10 +429,7 @@ def _fidelity_scatter_mpl(label, title, xlabel, ylabel, x, y, status, flagged, p
 
 
 def agent_fidelity_scatter_mpl(cfg, tract_rows, path):
-    from output_data import flag_equality
-    df = flag_equality(tract_rows, "declared_agents", "reconstructed_agents")
-    caption = (f"{df['flagged'].sum():,} of {df.height:,} tracts show an agent-count mismatch "
-               f"(expected: 0, always-equality regardless of status -- PM-PROTO-003-B Sec.2).")
+    df, caption = output_data_mod.agent_fidelity_flags(tract_rows)  # RPM-006 extraction
     p = _fidelity_scatter_mpl(
         cfg["short_label"], f"{cfg['short_label']} -- agent-count reconstruction fidelity",
         "declared agents (Input)", "reconstructed agents (Output)",
@@ -446,10 +440,7 @@ def agent_fidelity_scatter_mpl(cfg, tract_rows, path):
 
 
 def household_fidelity_scatter_mpl(cfg, bucket_rows, path):
-    from output_data import flag_household_tolerance
-    df = flag_household_tolerance(bucket_rows)
-    caption = (f"{df['flagged'].sum():,} of {df.height:,} (tract, size-bucket) pairs violate their "
-               f"status's dwelling-count constraint (PM-PROTO-003-B Sec.2).")
+    df, caption = output_data_mod.household_fidelity_flags(bucket_rows)  # RPM-006 extraction
     p = _fidelity_scatter_mpl(
         cfg["short_label"], f"{cfg['short_label']} -- household-count reconstruction fidelity",
         "declared households/bucket (Input)", "reconstructed households/bucket (Output)",
@@ -460,10 +451,7 @@ def household_fidelity_scatter_mpl(cfg, bucket_rows, path):
 
 
 def agent_fitted_scatter_mpl(cfg, agent_rows, path):
-    from output_data import flag_equality
-    df = flag_equality(agent_rows, "declared", "reconstructed")
-    caption = (f"{df['flagged'].sum():,} of {df.height:,} (tract, agent-column) pairs show a "
-               f"mismatch (expected: 0 -- PM-PROTO-003-B Sec.2).")
+    df, caption = output_data_mod.agent_fitted_flags(agent_rows)  # RPM-006 extraction
     p = _fidelity_scatter_mpl(
         cfg["short_label"], f"{cfg['short_label']} -- agents by age/gender: fitted vs. ground truth",
         "ground truth agents/column (Input)", "fitted agents/column (Output)",
@@ -507,9 +495,7 @@ def solved_vs_declared_probability_mpl(cfg, cfg_df, reconstruction, path):
     else:
         legend_note = " " + _legend_note(len(codes))  # see scatter_agents_households_mpl
     save(fig, path)
-    total_never_used = sum(d["never_used"].values())
-    caption = (f"{total_never_used:,} catalog (macroregion, household_conf) pairs had a declared "
-               f"probability but zero solved occurrences (excluded above).{legend_note}")
+    caption = output_data_mod.solved_vs_declared_never_used_caption(d) + legend_note  # RPM-006 extraction
     return path, caption
 
 
@@ -521,13 +507,10 @@ def agent_error_distribution_mpl(cfg, validation, path):
     same value-count-bar-chart-not-a-continuous-histogram reasoning (see
     that function's own docstring)."""
     label = cfg["short_label"]
-    values = [r["total_abs_error"] for r in validation["agent_rows"]]
-    counts = {}
-    for v in values:
-        counts[v] = counts.get(v, 0) + 1
-    xs = sorted(counts)
+    ed = data_pop.agent_error_distribution_data(validation)  # RPM-006 extraction
+    xs = ed["xs"]
     xs_str = [str(x) for x in xs]
-    ys = [counts[x] for x in xs]
+    ys = ed["ys"]
     colors = [LIGHT["accent"] if x == 0 else "#BF616A" for x in xs]  # #BF616A == output_charts.FLAG_COLOR
     fig, ax = new_axes(_figsize(FULL_PX, 2.6))
     ax.bar(xs_str, ys, color=colors, width=0.6)
@@ -536,11 +519,7 @@ def agent_error_distribution_mpl(cfg, validation, path):
     ax.set_xlabel("total absolute agent-count error (sum |declared - reconstructed| across 8 columns)")
     ax.set_ylabel("number of tracts (log scale)")
     ax.set_title(f"{label} -- agent-count error distribution, per tract")
-    n_exact = counts.get(0, 0)
-    n_total = len(values)
-    caption = (f"{n_exact:,} of {n_total:,} tracts ({100 * n_exact / n_total:.4f}%) show exact "
-               f"agent-count match (expected: 100%). Any nonzero bar is a genuine defect, listed "
-               f"explicitly below, not rounded away.")
+    caption = ed["caption"]
     save(fig, path)
     return path, caption
 
@@ -551,20 +530,13 @@ def dwelling_error_distribution_mpl(cfg, validation, path):
     own docstring)."""
     from output_charts import STATUS_COLORS, STATUS_ORDER
     label = cfg["short_label"]
-    rows = validation["dwelling_rows"]
-    values = np.array([r["signed_total_error"] for r in rows])
-    statuses = np.array([r["status"] or "(no status)" for r in rows])
-    lo, hi = int(values.min()), int(values.max())
-    if lo == hi:
-        lo, hi = lo - 1, hi + 1
-    edges = np.arange(lo, hi + 2) - 0.5
-    centers = (edges[:-1] + edges[1:]) / 2
+    dd = data_pop.dwelling_error_distribution_data(validation, STATUS_ORDER)  # RPM-006 extraction
+    centers = dd["centers"]
 
     fig, ax = new_axes(_figsize(FULL_PX, 2.6))
-    present = [s for s in STATUS_ORDER if (statuses == s).any()]
+    present = dd["present"]
     for s in present:
-        mask = statuses == s
-        hist, _ = np.histogram(values[mask], bins=edges)
+        hist = dd["hists"][s]
         nz = hist > 0
         if not nz.any():
             continue
@@ -574,11 +546,7 @@ def dwelling_error_distribution_mpl(cfg, validation, path):
     ax.set_ylabel("number of tracts")
     ax.set_title(f"{label} -- dwelling-count error distribution, per tract, by status")
     ax.legend(loc="upper right", fontsize=5.5)
-    n_valid = validation["dwelling_exact_by_status"].get("valid", {}).get("n", 0)
-    n_valid_exact = validation["dwelling_exact_by_status"].get("valid", {}).get("n_exact", 0)
-    caption = (f"`valid` tracts: {n_valid_exact:,}/{n_valid:,} exact (equality constraint). "
-               f"`population_over`/`population_under` tracts show nonzero error BY DESIGN -- "
-               f"expected, not a defect.")
+    caption = dd["caption"]
     save(fig, path)
     return path, caption
 
@@ -754,21 +722,9 @@ def column_ground_truth_scatter_grid_mpl(cfg, comparisons, path):
 # session, tighter than LEGEND_MAX_CODES (8) above -- that threshold is for
 # macroregion codes on a narrower two-col chart, this one has a full-width
 # page and a legend row of its own to spend on it.
-MEASUREMENT_LEGEND_MAX_CATEGORIES = 15
-
-
-def _log_floor_fill(x, y):
-    """Replaces non-positive values with a shared floor just under the
-    smallest positive value present, so zero counts still show up (at the
-    bottom of the axis) on a log-log scatter instead of matplotlib silently
-    dropping them -- a count of exactly 0 (a category missing entirely from
-    one tract's reconstruction) is itself a meaningful, interesting point
-    here, not noise to discard. Returns (x_filled, y_filled, floor,
-    n_replaced)."""
-    positive = np.concatenate([x[x > 0], y[y > 0]])
-    floor = max(0.5, float(positive.min()) / 2) if len(positive) else 1.0
-    n_replaced = int(((x <= 0) | (y <= 0)).sum())
-    return np.where(x <= 0, floor, x), np.where(y <= 0, floor, y), floor, n_replaced
+# RPM-006: moved to population_data (shared with the interactive report).
+MEASUREMENT_LEGEND_MAX_CATEGORIES = data_pop.MEASUREMENT_LEGEND_MAX_CATEGORIES
+_log_floor_fill = data_pop.log_floor_fill
 
 
 # Target width for each of a measurement page's THREE side-by-side columns
@@ -804,12 +760,12 @@ def measurement_validation_scatters_mpl(cfg, column, prob_comparison, count_comp
     # distinct tracts, unusable as a color key) with a separate, smaller
     # `color` field (activity_detail) carried alongside it for exactly this
     # purpose -- see population_data.od_matrix_ground_truth_comparison.
-    notes = []
-    prob_color = prob_comparison.get("color", prob_comparison["category"])
-    count_color = count_comparison.get("color", count_comparison["category"])
-    categories = sorted({str(c) for c in prob_color} | {str(c) for c in count_color})
+    prep = data_pop.measurement_scatter_prep(prob_comparison, count_comparison)  # RPM-006 extraction
+    notes = prep["notes"]
+    prob_color, count_color = prep["prob_color"], prep["count_color"]
+    categories = prep["categories"]
     color_map = category_colors(categories)
-    show_legend = len(categories) <= MEASUREMENT_LEGEND_MAX_CATEGORIES
+    show_legend = prep["show_legend"]
 
     # -- Panel 1: probability scatter --
     fig1, ax1 = new_axes(_figsize(THREE_COL_PX, 1.05))
@@ -847,19 +803,12 @@ def measurement_validation_scatters_mpl(cfg, column, prob_comparison, count_comp
         ncol = -(-len(categories) // 6)
         ax1.legend(loc="lower right", fontsize=4.5, ncol=ncol, framealpha=0.85,
                    handletextpad=0.3, columnspacing=0.6, labelspacing=0.25)
-    else:
-        notes.append(f"{len(categories)} categories -- legend omitted past "
-                     f"{MEASUREMENT_LEGEND_MAX_CATEGORIES}, colored for grouping only.")
     save(fig1, prob_path)
 
     # -- Panel 2: count scatter --
     fig2, ax2 = new_axes(_figsize(THREE_COL_PX, 1.05))
-    x2, y2 = np.array(count_comparison["x"], dtype=float), np.array(count_comparison["y"], dtype=float)
     cat2 = np.array([str(c) for c in count_color], dtype=object)
-    x2f, y2f, floor2, n_zero = _log_floor_fill(x2, y2)
-    if n_zero:
-        notes.append(f"{n_zero:,} (tract, category) count pair(s) had a zero on one side -- "
-                      f"shown at the axis floor ({floor2:.2g}), a log scale can't represent 0.")
+    x2f, y2f = prep["x2f"], prep["y2f"]
     for cat in categories:
         mask = cat2 == cat
         if mask.any():

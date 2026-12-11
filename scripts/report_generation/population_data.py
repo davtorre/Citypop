@@ -907,18 +907,45 @@ def schedule_tract_count_comparison(cfg):
 #     correctly" -- the question that's actually still open, not the one
 #     PMD-018 already settled.
 
-def income_band_ground_truth_comparison(cfg):
-    truth = pl.read_parquet(resolve(cfg["ground_truth_tables"]["income_band"])).filter(pl.col("geo_level") == "deso")
+def _income_band_truth(cfg, key="income_band"):
+    """DeSO-level income_band ground truth as [geo_id, income_band, count].
+
+    Default (every config up to v0.2.1): ground_truth_tables[key] is income_band.parquet, read as-is.
+    PMD-027 (v0.2.2): with cfg["income_band_ground_truth"] == "j2_emp_income_band", the "income_band"
+    entry points at age_sex_edu_occ_income.parquet (J2) instead and is collapsed to its DeSO marginal
+    of emp_income_band -- the same EMPLOYMENT-income definition (d01-d10 + 'none', whole population)
+    the v0.2.2 draw uses. income_band.parquet (TOTAL income, 15+ only) then only appears as the
+    separately-labelled "income_band_total_reference" measurement."""
+    truth = pl.read_parquet(resolve(cfg["ground_truth_tables"][key])).filter(pl.col("geo_level") == "deso")
+    if key == "income_band" and cfg.get("income_band_ground_truth") == "j2_emp_income_band":
+        truth = (truth.group_by("geo_id", "emp_income_band").agg(pl.col("count").sum())
+                 .rename({"emp_income_band": "income_band"}).sort("geo_id", "income_band"))
+    return truth
+
+
+def _income_band_synth(cfg, key="income_band"):
+    """Synthetic [geo_id, income_band, ...] for the income_band pages. PMD-028 (v0.2.3): with
+    cfg["income_band_ground_truth"] == "income_band_parquet_15plus" the synthetic side is restricted to
+    income_band != 'none' (= ages 15+, asserted by assign_demographics.py in that mode), matching
+    income_band.parquet's 15+ total-income scope. Every earlier config: whole population, as before."""
     synth = pl.read_parquet(resolve(cfg["full_population_parquet"])).rename({"census_tract_ID": "geo_id"})
+    if key == "income_band" and cfg.get("income_band_ground_truth") == "income_band_parquet_15plus":
+        synth = synth.filter(pl.col("income_band") != "none")
+    return synth
+
+
+def income_band_ground_truth_comparison(cfg, key="income_band"):
+    truth = _income_band_truth(cfg, key)
+    synth = _income_band_synth(cfg, key)
     return _paired_comparison(
         synth, ["geo_id"], "income_band",
         truth, ["geo_id"], "income_band", truth_count_col="count",
     )
 
 
-def income_band_tract_count_comparison(cfg):
-    truth = pl.read_parquet(resolve(cfg["ground_truth_tables"]["income_band"])).filter(pl.col("geo_level") == "deso")
-    synth = pl.read_parquet(resolve(cfg["full_population_parquet"])).rename({"census_tract_ID": "geo_id"})
+def income_band_tract_count_comparison(cfg, key="income_band"):
+    truth = _income_band_truth(cfg, key)
+    synth = _income_band_synth(cfg, key)
     return _tract_count_pairs(
         synth, ["geo_id"], "income_band", "geo_id",
         truth, ["geo_id"], "income_band", truth_count_col="count",
@@ -973,10 +1000,16 @@ def education_level_tract_count_comparison(cfg):
     )
 
 
+# '0' = v0.1.1-v0.2.1 placeholder; 'none' = v0.2.2's not-employed code (PMD-027). Both are excluded
+# on the truth side (the synthetic side never carries either: occupation_code is null when not
+# employed). v0.2.2's 'unknown' (employed, occupation missing) is kept on both sides as a category.
+OCCUPATION_EXCLUDED_CODES = ["0", "none"]
+
+
 def occupation_code_ground_truth_comparison(cfg):
     truth = (
         pl.read_parquet(resolve(cfg["ground_truth_tables"]["occupation_code"]))
-        .filter((pl.col("geo_level") == "deso") & (pl.col("occupation_code") != "0"))
+        .filter((pl.col("geo_level") == "deso") & ~pl.col("occupation_code").is_in(OCCUPATION_EXCLUDED_CODES))
     )
     synth = (
         pl.read_parquet(resolve(cfg["full_population_parquet"]))
@@ -992,7 +1025,7 @@ def occupation_code_ground_truth_comparison(cfg):
 def occupation_code_tract_count_comparison(cfg):
     truth = (
         pl.read_parquet(resolve(cfg["ground_truth_tables"]["occupation_code"]))
-        .filter((pl.col("geo_level") == "deso") & (pl.col("occupation_code") != "0"))
+        .filter((pl.col("geo_level") == "deso") & ~pl.col("occupation_code").is_in(OCCUPATION_EXCLUDED_CODES))
     )
     synth = (
         pl.read_parquet(resolve(cfg["full_population_parquet"]))
@@ -1042,6 +1075,181 @@ COLUMN_GROUND_TRUTH_FUNCS["employment_status"] = employment_status_ground_truth_
 COLUMN_GROUND_TRUTH_FUNCS["education_level"] = education_level_ground_truth_comparison
 COLUMN_GROUND_TRUTH_FUNCS["occupation_code"] = occupation_code_ground_truth_comparison
 COLUMN_GROUND_TRUTH_FUNCS["industry_code"] = industry_code_ground_truth_comparison
+
+
+# ── PMD-027: config-gated extra measurements (v0.2.2) ──────────────────────────
+#
+# Not added to COLUMN_GROUND_TRUTH_FUNCS (whose fixed order every existing config's PDF/interactive
+# report relies on). measurement_columns(cfg) inserts each one after its anchor only when the config's
+# ground_truth_tables carries its key, so configs without these keys see exactly the old list.
+
+def income_band_total_reference_comparison(cfg):
+    """Reference only: synthetic income_band (EMPLOYMENT income, whole population) against
+    income_band.parquet (TOTAL income, 15+ only) -- a different definition, kept to show that the
+    v0.2.1-era 48.67% figure is a definitional mismatch (~= the synthetic 'none' share)."""
+    return income_band_ground_truth_comparison(cfg, key="income_band_total_reference")
+
+
+def income_band_total_reference_tract_count_comparison(cfg):
+    return income_band_tract_count_comparison(cfg, key="income_band_total_reference")
+
+
+def _ssyk1_truth(cfg):
+    return (pl.read_parquet(resolve(cfg["ground_truth_tables"]["ssyk1"])).filter(pl.col("geo_level") == "deso")
+            .group_by("geo_id", "ssyk1").agg(pl.col("count").sum()).sort("geo_id", "ssyk1"))
+
+
+def ssyk1_ground_truth_comparison(cfg):
+    """Synthetic ssyk1 (all rows, 'none' included) vs J2's DeSO ssyk1 marginal."""
+    synth = pl.read_parquet(resolve(cfg["full_population_parquet"]), columns=["census_tract_ID", "ssyk1"]) \
+        .rename({"census_tract_ID": "geo_id"})
+    return _paired_comparison(synth, ["geo_id"], "ssyk1", _ssyk1_truth(cfg), ["geo_id"], "ssyk1",
+                              truth_count_col="count")
+
+
+def ssyk1_tract_count_comparison(cfg):
+    synth = pl.read_parquet(resolve(cfg["full_population_parquet"]), columns=["census_tract_ID", "ssyk1"]) \
+        .rename({"census_tract_ID": "geo_id"})
+    return _tract_count_pairs(synth, ["geo_id"], "ssyk1", "geo_id", _ssyk1_truth(cfg), ["geo_id"], "ssyk1",
+                              truth_count_col="count")
+
+
+# ── PMD-028: config-gated extra measurements (v0.2.3) ──────────────────────────
+
+def _income_band_j2_frames(cfg):
+    """J2's DeSO total-income marginal (v0.2.3 `income_band` column) and the synthetic income_band,
+    both restricted to income_band != 'none' (= ages 15+ on both sides in v0.2.3)."""
+    truth = (pl.read_parquet(resolve(cfg["ground_truth_tables"]["income_band_j2"]))
+             .filter((pl.col("geo_level") == "deso") & (pl.col("income_band") != "none"))
+             .group_by("geo_id", "income_band").agg(pl.col("count").sum()).sort("geo_id", "income_band"))
+    synth = (pl.read_parquet(resolve(cfg["full_population_parquet"]), columns=["census_tract_ID", "income_band"])
+             .rename({"census_tract_ID": "geo_id"}).filter(pl.col("income_band") != "none"))
+    return synth, truth
+
+
+def income_band_j2_comparison(cfg):
+    synth, truth = _income_band_j2_frames(cfg)
+    return _paired_comparison(synth, ["geo_id"], "income_band", truth, ["geo_id"], "income_band",
+                              truth_count_col="count")
+
+
+def income_band_j2_tract_count_comparison(cfg):
+    synth, truth = _income_band_j2_frames(cfg)
+    return _tract_count_pairs(synth, ["geo_id"], "income_band", "geo_id", truth, ["geo_id"], "income_band",
+                              truth_count_col="count")
+
+
+def _activity_full_frames(cfg):
+    """Final population's activity, ALL ages (no codebook-row exclusion), keyed (DeSO, age_band, sex)
+    against professional_condition.parquet's DeSO rows. Unlike the `activity` page (stage-1
+    assignment parquet, ages >= 19), this shows the activity the demographics draw conditions on."""
+    truth = (pl.read_parquet(resolve(cfg["ground_truth_tables"]["activity_full_population"]))
+             .filter(pl.col("geo_level") == "deso"))
+    edges = _age_band_edges(truth["age_band"].unique().to_list())
+    synth = (pl.read_parquet(resolve(cfg["full_population_parquet"]),
+                             columns=["census_tract_ID", "age", "sex", "activity"])
+             .rename({"census_tract_ID": "geo_id"})
+             .with_columns(_age_band_expr(edges).alias("age_band")))
+    return synth, truth
+
+
+def activity_full_population_comparison(cfg):
+    synth, truth = _activity_full_frames(cfg)
+    return _paired_comparison(synth, ["geo_id", "age_band", "sex"], "activity",
+                              truth, ["geo_id", "age_band", "sex"], "activity", truth_count_col="count")
+
+
+def activity_full_population_tract_count_comparison(cfg):
+    synth, truth = _activity_full_frames(cfg)
+    return _tract_count_pairs(synth, ["geo_id", "age_band", "sex"], "activity", "geo_id",
+                              truth, ["geo_id", "age_band", "sex"], "activity", truth_count_col="count")
+
+
+# ── PMD-029: config-gated destination placement page (v0.2.4) ─────────────────
+
+def _destination_placement_frames(cfg):
+    """Destination building `placement` (v0.2.4 buildings column: footprint / inside / snapped /
+    cell_split / cell_split_any / point / cell_point) within each (destination DeSO, od_key) pool.
+    Truth = the capacity share of each placement among that pool's buildings (local_unit rows of the
+    sector, school rows of the level), i.e. what the capacity-weighted draw should reproduce. Synthetic
+    side = agents whose building was drawn inside their drawn DeSO (activity_detail_tier == deso_od
+    and building_tier == exact_geo), so both sides describe the same pool."""
+    b = (pl.read_parquet(resolve(cfg["ground_truth_tables"]["destination_placement"]),
+                         columns=["building_id", "category", "subtype", "sector", "capacity", "deso", "placement"])
+         .filter(pl.col("category").is_in(["local_unit", "school"]))
+         .with_columns(pl.when(pl.col("category") == "local_unit").then(pl.col("sector"))
+                       .otherwise(pl.col("subtype")).alias("od_key")))
+    truth = (b.group_by(pl.col("deso").alias("geo_id"), "od_key", "placement")
+             .agg(pl.col("capacity").sum().alias("count")))
+    synth = (pl.read_parquet(resolve(cfg["full_population_parquet"]),
+                             columns=["od_key", "dest_geo_id", "activity_detail_tier", "building_id", "building_tier"])
+             .filter((pl.col("activity_detail_tier") == "deso_od") & (pl.col("building_tier") == "exact_geo"))
+             .join(b.select("building_id", "placement"), on="building_id", how="left")
+             .select(pl.col("dest_geo_id").alias("geo_id"), "od_key", "placement"))
+    return synth, truth
+
+
+def destination_placement_comparison(cfg):
+    synth, truth = _destination_placement_frames(cfg)
+    return _paired_comparison(synth, ["geo_id", "od_key"], "placement",
+                              truth, ["geo_id", "od_key"], "placement", truth_count_col="count")
+
+
+def destination_placement_tract_count_comparison(cfg):
+    synth, truth = _destination_placement_frames(cfg)
+    return _tract_count_pairs(synth, ["geo_id", "od_key"], "placement", "geo_id",
+                              truth, ["geo_id", "od_key"], "placement", truth_count_col="count")
+
+
+EXTRA_MEASUREMENTS = [  # (column, anchor it follows)
+    ("destination_placement", "od_matrix"),
+    ("activity_full_population", "activity"),
+    ("income_band_total_reference", "income_band"),
+    ("income_band_j2", "income_band"),
+    ("ssyk1", "occupation_code"),
+]
+EXTRA_GROUND_TRUTH_FUNCS = {
+    "destination_placement": destination_placement_comparison,
+    "activity_full_population": activity_full_population_comparison,
+    "income_band_total_reference": income_band_total_reference_comparison,
+    "income_band_j2": income_band_j2_comparison,
+    "ssyk1": ssyk1_ground_truth_comparison,
+}
+EXTRA_TRACT_COUNT_FUNCS = {
+    "destination_placement": destination_placement_tract_count_comparison,
+    "activity_full_population": activity_full_population_tract_count_comparison,
+    "income_band_total_reference": income_band_total_reference_tract_count_comparison,
+    "income_band_j2": income_band_j2_tract_count_comparison,
+    "ssyk1": ssyk1_tract_count_comparison,
+}
+EXTRA_MEASUREMENT_TITLES = {
+    "destination_placement": "destination building placement vs. buildings.parquet capacity share "
+                             "per (destination DeSO, sector/level)",
+    "activity_full_population": "activity (final population, all ages) vs. professional_condition",
+    "income_band_total_reference": "income_band vs. income_band.parquet (reference only: total income, "
+                                   "different definition, 15+ only)",
+    "income_band_j2": "income_band vs. J2 (age_sex_edu_occ_income) DeSO total-income marginal, 15+",
+    "ssyk1": "ssyk1 assignment vs. J2 (age_sex_edu_occ_income) DeSO marginal",
+}
+
+
+def measurement_columns(cfg):
+    """Measurement pages in display order: COLUMN_GROUND_TRUTH_FUNCS' fixed order, plus each
+    EXTRA_MEASUREMENTS column right after its anchor when cfg's ground_truth_tables has its key."""
+    cols = list(COLUMN_GROUND_TRUTH_FUNCS)
+    gt = cfg.get("ground_truth_tables", {})
+    for col, anchor in EXTRA_MEASUREMENTS:
+        if col in gt and anchor in cols:
+            cols.insert(cols.index(anchor) + 1, col)
+    return cols
+
+
+def ground_truth_func(column):
+    return COLUMN_GROUND_TRUTH_FUNCS.get(column) or EXTRA_GROUND_TRUTH_FUNCS[column]
+
+
+def tract_count_func(column):
+    return COLUMN_TRACT_COUNT_FUNCS.get(column) or EXTRA_TRACT_COUNT_FUNCS[column]
 
 
 COLUMN_TRACT_COUNT_FUNCS = {
@@ -1277,3 +1485,99 @@ MEASUREMENT_DESCRIPTIONS = {
         "macro-sectors exists anywhere in the v0.1.1 bundle."
     ),
 }
+
+
+# ── RPM-006 extractions (interactive report) ────────────────────────────────
+#
+# Computations that used to live inline in mpl_charts.py's Validation
+# plotting functions, moved here unchanged so the interactive report
+# (interactive/payload_validation.py) and the PDF read the same numbers and
+# caption strings. The mpl functions now call these; no behaviour change.
+
+def agent_error_distribution_data(validation):
+    """Value counts of per-tract total_abs_error (agent counts) plus the
+    PDF caption -- formerly inline in mpl_charts.agent_error_distribution_mpl."""
+    values = [r["total_abs_error"] for r in validation["agent_rows"]]
+    counts = {}
+    for v in values:
+        counts[v] = counts.get(v, 0) + 1
+    xs = sorted(counts)
+    n_exact = counts.get(0, 0)
+    n_total = len(values)
+    caption = (f"{n_exact:,} of {n_total:,} tracts ({100 * n_exact / n_total:.4f}%) show exact "
+               f"agent-count match (expected: 100%). Any nonzero bar is a genuine defect, listed "
+               f"explicitly below, not rounded away.")
+    return dict(xs=xs, ys=[counts[x] for x in xs], counts=counts,
+                n_exact=n_exact, n_total=n_total, caption=caption)
+
+
+def dwelling_error_distribution_data(validation, status_order):
+    """Integer-centred histogram of per-tract signed_total_error (dwelling
+    counts), one histogram per status present (in `status_order`), plus the
+    PDF caption -- formerly inline in mpl_charts.dwelling_error_distribution_mpl.
+    `hists[s]` is the full-length count array over `centers` (zeros kept;
+    the mpl function drops them at draw time, as before)."""
+    rows = validation["dwelling_rows"]
+    values = np.array([r["signed_total_error"] for r in rows])
+    statuses = np.array([r["status"] or "(no status)" for r in rows])
+    lo, hi = int(values.min()), int(values.max())
+    if lo == hi:
+        lo, hi = lo - 1, hi + 1
+    edges = np.arange(lo, hi + 2) - 0.5
+    centers = (edges[:-1] + edges[1:]) / 2
+    present = [s for s in status_order if (statuses == s).any()]
+    hists = {}
+    for s in present:
+        hist, _ = np.histogram(values[statuses == s], bins=edges)
+        hists[s] = hist
+    n_valid = validation["dwelling_exact_by_status"].get("valid", {}).get("n", 0)
+    n_valid_exact = validation["dwelling_exact_by_status"].get("valid", {}).get("n_exact", 0)
+    caption = (f"`valid` tracts: {n_valid_exact:,}/{n_valid:,} exact (equality constraint). "
+               f"`population_over`/`population_under` tracts show nonzero error BY DESIGN -- "
+               f"expected, not a defect.")
+    return dict(edges=edges, centers=centers, present=present, hists=hists, caption=caption)
+
+
+MEASUREMENT_LEGEND_MAX_CATEGORIES = 15
+
+
+def log_floor_fill(x, y):
+    """Replaces non-positive values with a shared floor just under the
+    smallest positive value present, so zero counts still show up (at the
+    bottom of the axis) on a log-log scatter instead of being silently
+    dropped -- a count of exactly 0 (a category missing entirely from
+    one tract's reconstruction) is itself a meaningful, interesting point
+    here, not noise to discard. Returns (x_filled, y_filled, floor,
+    n_replaced). Formerly mpl_charts._log_floor_fill."""
+    positive = np.concatenate([x[x > 0], y[y > 0]])
+    floor = max(0.5, float(positive.min()) / 2) if len(positive) else 1.0
+    n_replaced = int(((x <= 0) | (y <= 0)).sum())
+    return np.where(x <= 0, floor, x), np.where(y <= 0, floor, y), floor, n_replaced
+
+
+def measurement_scatter_prep(prob_comparison, count_comparison):
+    """Shared prep for one measurement page's probability + count panels --
+    formerly inline in mpl_charts.measurement_validation_scatters_mpl.
+    Colors by each comparison's own `color` field when present, falling
+    back to `category` (od_matrix's `category` is dest_geo_id, with a
+    smaller `color` field carried for exactly this purpose). Returns the
+    colour keys, the sorted category list, the legend gate, the
+    floor-filled count arrays and the page's caption notes (legend omitted
+    / zero-count floor used), in the order the PDF prints them."""
+    notes = []
+    prob_color = prob_comparison.get("color", prob_comparison["category"])
+    count_color = count_comparison.get("color", count_comparison["category"])
+    categories = sorted({str(c) for c in prob_color} | {str(c) for c in count_color})
+    show_legend = len(categories) <= MEASUREMENT_LEGEND_MAX_CATEGORIES
+    if not show_legend:
+        notes.append(f"{len(categories)} categories -- legend omitted past "
+                     f"{MEASUREMENT_LEGEND_MAX_CATEGORIES}, colored for grouping only.")
+    x2 = np.array(count_comparison["x"], dtype=float)
+    y2 = np.array(count_comparison["y"], dtype=float)
+    x2f, y2f, floor2, n_zero = log_floor_fill(x2, y2)
+    if n_zero:
+        notes.append(f"{n_zero:,} (tract, category) count pair(s) had a zero on one side -- "
+                      f"shown at the axis floor ({floor2:.2g}), a log scale can't represent 0.")
+    return dict(prob_color=prob_color, count_color=count_color, categories=categories,
+                show_legend=show_legend, x2f=x2f, y2f=y2f, floor=floor2, n_zero=n_zero,
+                notes=notes)

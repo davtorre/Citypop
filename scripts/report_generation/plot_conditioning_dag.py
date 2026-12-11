@@ -320,7 +320,7 @@ DYNAMO_LEGEND = [
 ]
 
 
-DYNAMO_VERSIONS = ("v0.1.1", "v0.2.0", "v0.2.1")
+DYNAMO_VERSIONS = ("v0.1.1", "v0.2.0", "v0.2.1", "v0.2.2", "v0.2.3", "v0.2.4")
 
 
 def dynamo_spec(version):
@@ -338,7 +338,7 @@ def dynamo_spec(version):
     edges = list(_BASE_DYNAMO_EDGES)
     extra = {"footnote": None, "addresses_gap": False}
 
-    if version in ("v0.2.0", "v0.2.1"):
+    if version in ("v0.2.0", "v0.2.1", "v0.2.2", "v0.2.3", "v0.2.4"):
         # PMD-020 spec (this brief's own S2): income_band now draws from
         # age_sex_edu_occ_income.parquet ("J2"), conditioned on
         # {area, age_band, sex, education_level, occupation_code} -- a
@@ -379,7 +379,7 @@ def dynamo_spec(version):
         )
         extra["addresses_gap"] = True
 
-    if version == "v0.2.1":
+    if version in ("v0.2.1", "v0.2.2", "v0.2.3", "v0.2.4"):
         # PMD-024 S4, from PMD-023's run summary: v0.2.1's addresses.parquet is a
         # valid file (2,776,679 rows, every building_id resolves), so v0.2.0's
         # "corrupted/unusable" note no longer applies -- dropped. It is still not
@@ -396,6 +396,69 @@ def dynamo_spec(version):
             "1.104 hh per dwelling-capacity unit (v0.2.0: 1.397). income_band: J2 4-tier, unchanged.\n"
             "Destination: deso_od 99.9945% / kommun_od 0.0055% (v0.2.0: 98.40% / 1.60%); "
             "building kommun_fallback 0.22% (v0.2.0: 0.10%; ~6.9k local units re-zoned by the bundle)."
+        )
+
+    if version in ("v0.2.2", "v0.2.3", "v0.2.4"):
+        # PMD-027: income_band and ssyk1 (first SSYK digit) are drawn as ONE joint J2 draw given
+        # (area, age_band, sex, education_level, activity class) -- employed agents only from J2
+        # rows with ssyk1 1-9/unknown, not-employed only from 'none'. occupation_code (3-digit) is
+        # then drawn within the drawn ssyk1, ladder DeSO -> kommun -> national. So the old
+        # area-only occupation_code -> income_band edge goes; income_band is replaced by the joint
+        # node, and occupation_code moves downstream of it. age stands in for age_band and sex,
+        # as for every other node here.
+        del nodes["income_band"]
+        nodes["ssyk1_income"] = dict(
+            x=10.5, y=4.4, label="ssyk1 × income_band",
+            sub="pa={area,age_band,sex,\nedu_level,activity}\n4-tier joint (J2)",
+            color=AGE_SEX, w=3.15,
+        )
+        nodes["occupation_code"] = dict(
+            x=13.1, y=2.0, label="occupation_code",
+            sub="pa={area,ssyk1}, employed-only\nwithin ssyk1, 3-tier geo",
+            color=GEO_ONLY, w=3.15,
+        )
+        edges = [e for e in edges if e[1] not in ("income_band", "occupation_code")
+                 and e[0] != "income_band"]
+        edges += [
+            ("area", "ssyk1_income", 0.15),
+            ("age", "ssyk1_income", 0.2),
+            ("education_level", "ssyk1_income", 0.1),
+            ("activity", "ssyk1_income", -0.15),
+            ("ssyk1_income", "occupation_code", 0.1),
+            ("area", "occupation_code", 0.2),
+        ]
+        extra["footnote"] = (
+            "v0.2.2 (v0.2.1 population reused up to demographics): ssyk1 and income_band (employment income) "
+            "drawn jointly from J2 given area+age_band+sex+edu_level+activity class.\n"
+            "Joint tiers: deso 96.28% / kommun 3.61% / national 0.11% / national no-edu 0%. "
+            "occupation_code within ssyk1: deso 91.65% / kommun 23 agents / 'unknown' (no draw) 8.35% of employed."
+        )
+
+    if version in ("v0.2.3", "v0.2.4"):
+        # PMD-028: same graph as v0.2.2 (pa of the joint node = {area, age, education_level,
+        # activity}), but activity now enters with its full 3 classes (employed/student/unemployed,
+        # matched to J2's own activity column) and income_band is TOTAL income (same definition as
+        # income_band.parquet). Destination/schedule/residence were re-run on v0.2.3's od_by_activity.
+        nodes["ssyk1_income"] = dict(
+            nodes["ssyk1_income"],
+            sub="pa={area,age_band,sex,\nedu_level,activity (3-class)}\n4-tier joint (J2, total income)",
+        )
+        extra["footnote"] = (
+            "v0.2.3 (solve..reconcile reused; destination/schedule/residence/demographics re-run): ssyk1 and "
+            "income_band (total income) drawn jointly from J2 given area+age_band+sex+edu_level+activity (3-class).\n"
+            "Joint tiers: deso 96.50% / kommun 3.13% / national 0.35% / national no-edu 0.02%. "
+            "occupation_code within ssyk1: deso 90.74% / kommun 42 agents / 'unknown' (no draw) 9.26% of employed."
+        )
+
+    if version == "v0.2.4":
+        # PMD-029: same graph as v0.2.3 (no parent set changes). The bundle places destinations on
+        # Lantmaeteriet Byggnad footprints (wbld:/campus: ids, no scell: schools) and changes school
+        # flows; only destination and schedule were re-run, everything else is v0.2.3's.
+        extra["footnote"] = (
+            "v0.2.4 (v0.2.3 population reused; destination/schedule re-run): destinations sit on building footprints "
+            "(workers 94.33%, students 89.69%; wbld:/campus: ids, no scell: schools).\n"
+            "Joint (ssyk1, income) draw as v0.2.3. Destination: deso_od 99.99% / kommun_od 455 agents; "
+            "building kommun_fallback 0.14%; higher-education students outside home kommun 38.0% (v0.2.3: 11.0%)."
         )
 
     return nodes, edges, extra

@@ -278,7 +278,24 @@ def national_error_data(cfg, schema, reconstruction):
     errs = [_relative_error_pct(d_male, r_male), _relative_error_pct(d_female, r_female),
             _relative_error_pct(d_total, r_total)]
 
-    return dict(ages=ages, male_err=male_err, female_err=female_err, cats=cats, errs=errs)
+    # RPM-006: the declared/reconstructed counts behind each relative error
+    # above, exposed for the interactive report's hover (same sums, no new
+    # metric) -- extra keys only, every existing caller ignores them.
+    male_declared, male_reconstructed, female_declared, female_reconstructed = [], [], [], []
+    for age in ages:
+        m_cols = [a for a in agents if age_of(a) == age and sex_of(a) in ("M", "male")]
+        f_cols = [a for a in agents if age_of(a) == age and sex_of(a) in ("F", "female")]
+        male_declared.append(sum(national[c]["declared"] for c in m_cols))
+        male_reconstructed.append(sum(national[c]["reconstructed"] for c in m_cols))
+        female_declared.append(sum(national[c]["declared"] for c in f_cols))
+        female_reconstructed.append(sum(national[c]["reconstructed"] for c in f_cols))
+    cat_declared = [d_male, d_female, d_total]
+    cat_reconstructed = [r_male, r_female, r_total]
+
+    return dict(ages=ages, male_err=male_err, female_err=female_err, cats=cats, errs=errs,
+                male_declared=male_declared, male_reconstructed=male_reconstructed,
+                female_declared=female_declared, female_reconstructed=female_reconstructed,
+                cat_declared=cat_declared, cat_reconstructed=cat_reconstructed)
 
 
 def national_household_size_data(schema, reconstruction):
@@ -369,6 +386,61 @@ def solved_rank_probability_data(cfg_df, reconstruction):
     )
 
     return dict(codes=codes, per_mr=per_mr_with_solved, all=all_with_solved)
+
+
+# ── RPM-006: computations previously inline in mpl_charts.py's plotting ────
+# ── functions, extracted so the interactive report reuses them verbatim. ───
+# ── mpl_charts calls these; its PDF output (PNGs + captions) is unchanged. ─
+
+def status_breakdown_data(output, status_order):
+    """Tract count per solver status, in `status_order` (output_charts.
+    STATUS_ORDER), plus the status-breakdown slide's caption text. Moved
+    verbatim out of mpl_charts.status_breakdown_bar_mpl."""
+    statuses = [e["status"] for e in output["data"].values()]
+    total = len(statuses)
+    counts = {s: statuses.count(s) for s in status_order}
+    present = [s for s in status_order if counts[s] > 0]
+    dominant = max(present, key=lambda s: counts[s])
+    caption = (f"By status: " + ", ".join(f"{s} {counts[s]:,} ({100*counts[s]/total:.1f}%)" for s in present)
+               + f". Dominant: {dominant} at {100*counts[dominant]/total:.1f}% of {total:,} tracts.")
+    return dict(counts=counts, present=present, total=total, dominant=dominant, caption=caption)
+
+
+def agent_fidelity_flags(tract_rows):
+    """(flagged DataFrame, caption) for the tract-level agent-count fidelity
+    scatter -- moved out of mpl_charts.agent_fidelity_scatter_mpl."""
+    df = flag_equality(tract_rows, "declared_agents", "reconstructed_agents")
+    caption = (f"{df['flagged'].sum():,} of {df.height:,} tracts show an agent-count mismatch "
+               f"(expected: 0, always-equality regardless of status -- PM-PROTO-003-B Sec.2).")
+    return df, caption
+
+
+def household_fidelity_flags(bucket_rows):
+    """(flagged DataFrame, caption) for the (tract, size-bucket) household
+    fidelity scatter -- moved out of mpl_charts.household_fidelity_scatter_mpl."""
+    df = flag_household_tolerance(bucket_rows)
+    caption = (f"{df['flagged'].sum():,} of {df.height:,} (tract, size-bucket) pairs violate their "
+               f"status's dwelling-count constraint (PM-PROTO-003-B Sec.2).")
+    return df, caption
+
+
+def agent_fitted_flags(agent_rows):
+    """(flagged DataFrame, caption) for the (tract, agent-column) fitted-vs-
+    ground-truth scatter -- moved out of mpl_charts.agent_fitted_scatter_mpl."""
+    df = flag_equality(agent_rows, "declared", "reconstructed")
+    caption = (f"{df['flagged'].sum():,} of {df.height:,} (tract, agent-column) pairs show a "
+               f"mismatch (expected: 0 -- PM-PROTO-003-B Sec.2).")
+    return df, caption
+
+
+def solved_vs_declared_never_used_caption(d):
+    """First sentence of the solved-vs-declared slide caption, from a
+    solved_vs_declared_data() result -- moved out of
+    mpl_charts.solved_vs_declared_probability_mpl (which appends its own
+    legend note)."""
+    total_never_used = sum(d["never_used"].values())
+    return (f"{total_never_used:,} catalog (macroregion, household_conf) pairs had a declared "
+            f"probability but zero solved occurrences (excluded above).")
 
 
 # ── error/fidelity statistics, for the PDF deck's stats tables (added on ───
